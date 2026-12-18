@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "md-viewer",
+  "productName": "MD Viewer",
   "version": "0.1.0",
   "identifier": "dev.local.mdviewer",
   "build": {
@@ -10,21 +10,51 @@
     "frontendDist": "../dist"
   },
   "app": {
-    "withGlobalTauri": true,
+    "withGlobalTauri": false,
     "windows": [
       {
-        "title": "md-viewer",
-        "width": 800,
-        "height": 600
+        "label": "main",
+        "title": "MD Viewer",
+        "width": 1200,
+        "height": 860,
+        "minWidth": 520,
+        "minHeight": 360,
+        "dragDropEnabled": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": {
+          "allow": ["**"],
+          "requireLiteralLeadingDot": false
+        }
+      }
     }
   },
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "Productivity",
+    "shortDescription": "가벼운 마크다운 뷰어",
+    "fileAssociations": [
+      {
+        "ext": ["md", "markdown", "mdown", "mkd"],
+        "name": "Markdown",
+        "description": "Markdown document",
+        "role": "Viewer",
+        "mimeType": "text/markdown",
+        "contentTypes": ["net.daringfireball.markdown"]
+      },
+      {
+        "ext": [],
+        "name": "Folder",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "contentTypes": ["public.folder"]
+      }
+    ],
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

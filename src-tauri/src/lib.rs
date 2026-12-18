@@ -1,14 +1,559 @@
-// Learn more about Tauri commands at https://tauri.app/develop/calling-rust/
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemBuilder, PredefinedMenuItem, Submenu, SubmenuBuilder};
+use tauri::{AppHandle, Emitter, Manager, State, Wry};
+
+const WIKILINK_SEARCH_DEPTH: usize = 6;
+const WIKILINK_ANCESTOR_LEVELS: usize = 4;
+const TREE_ENTRY_LIMIT: usize = 30_000;
+const MARKDOWN_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "mdx"];
+const IGNORED_DIRECTORIES: [&str; 5] = ["node_modules", "target", "dist", "build", "__pycache__"];
+
+#[derive(Default, Clone, serde::Serialize)]
+struct OpenRequest {
+    files: Vec<String>,
+    folder: Option<String>,
+}
+
+#[derive(Default)]
+struct OpenQueue {
+    ready: bool,
+    pending: OpenRequest,
+}
+
+struct FileWatcher {
+    watcher: RecommendedWatcher,
+    files: HashSet<PathBuf>,
+    directories: HashMap<PathBuf, usize>,
+}
+
+struct AppState {
+    queue: Mutex<OpenQueue>,
+    watcher: Mutex<Option<FileWatcher>>,
+    folder_watcher: Mutex<Option<RecommendedWatcher>>,
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| MARKDOWN_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+fn open_request_from(candidates: impl IntoIterator<Item = PathBuf>) -> OpenRequest {
+    let mut request = OpenRequest::default();
+    for path in candidates.into_iter().filter_map(|candidate| fs::canonicalize(candidate).ok()) {
+        let text = path.to_string_lossy().into_owned();
+        if path.is_dir() {
+            request.folder = Some(text);
+        } else if path.is_file() {
+            request.files.push(text);
+        }
+    }
+    request
+}
+
+fn open_request_from_args(arguments: impl IntoIterator<Item = String>) -> OpenRequest {
+    open_request_from(
+        arguments
+            .into_iter()
+            .filter(|argument| !argument.starts_with('-'))
+            .map(PathBuf::from),
+    )
+}
+
+fn focus_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+// 웹 화면이 준비되기 전에 들어온 파일·폴더는 모아 두었다가 frontend_ready 때 넘긴다(콜드 스타트 때 첫 파일이 사라지는 것 방지)
+fn deliver(app: &AppHandle, request: OpenRequest) {
+    if request.files.is_empty() && request.folder.is_none() {
+        return;
+    }
+    let state = app.state::<AppState>();
+    let mut queue = state.queue.lock().unwrap();
+    if queue.ready {
+        drop(queue);
+        let _ = app.emit("open-request", request);
+        focus_main_window(app);
+    } else {
+        queue.pending.files.extend(request.files);
+        if request.folder.is_some() {
+            queue.pending.folder = request.folder;
+        }
+    }
+}
+
 #[tauri::command]
-fn greet(name: &str) -> String {
-    format!("Hello, {}! You've been greeted from Rust!", name)
+fn classify_paths(paths: Vec<String>) -> OpenRequest {
+    open_request_from(paths.into_iter().map(PathBuf::from))
+}
+
+#[tauri::command]
+fn frontend_ready(state: State<AppState>) -> OpenRequest {
+    let mut queue = state.queue.lock().unwrap();
+    queue.ready = true;
+    std::mem::take(&mut queue.pending)
+}
+
+#[derive(serde::Serialize)]
+struct TreeNode {
+    name: String,
+    path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    children: Option<Vec<TreeNode>>,
+}
+
+fn is_ignored_name(name: &str) -> bool {
+    name.starts_with('.') || IGNORED_DIRECTORIES.contains(&name)
+}
+
+// 마크다운이 하나도 없는 폴더는 트리에서 뺀다. 심볼릭 링크 폴더는 순환을 막으려고 따라가지 않는다
+fn build_tree(directory: &Path, budget: &mut usize) -> Vec<TreeNode> {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return Vec::new();
+    };
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in entries.flatten() {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_ignored_name(&name) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else { continue };
+        let path = entry.path();
+        if file_type.is_dir() {
+            let children = build_tree(&path, budget);
+            if !children.is_empty() {
+                folders.push(TreeNode { name, path: path.to_string_lossy().into_owned(), children: Some(children) });
+            }
+        } else if (file_type.is_file() || file_type.is_symlink()) && is_markdown(&path) {
+            files.push(TreeNode { name, path: path.to_string_lossy().into_owned(), children: None });
+        }
+    }
+    let by_name = |left: &TreeNode, right: &TreeNode| left.name.to_lowercase().cmp(&right.name.to_lowercase());
+    folders.sort_by(by_name);
+    files.sort_by(by_name);
+    folders.extend(files);
+    folders
+}
+
+#[tauri::command]
+async fn list_markdown_tree(root: String) -> Result<Vec<TreeNode>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = PathBuf::from(root);
+        if !root.is_dir() {
+            return Err("폴더를 찾을 수 없습니다".to_string());
+        }
+        let mut budget = TREE_ENTRY_LIMIT;
+        Ok(build_tree(&root, &mut budget))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+// 폴더 안에서 파일이 생기거나 지워지거나 이름이 바뀌면 트리를 다시 그리도록 알린다(내용 변경은 file-changed 가 맡는다)
+#[tauri::command]
+fn watch_folder(app: AppHandle, state: State<AppState>, root: String) -> Result<(), String> {
+    let handle = app.clone();
+    let event_root = root.clone();
+    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let Ok(event) = result else { return };
+        let structural = matches!(
+            event.kind,
+            notify::EventKind::Create(_)
+                | notify::EventKind::Remove(_)
+                | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+        );
+        let relevant = event.paths.iter().any(|path| {
+            !path.components().any(|component| is_ignored_name(&component.as_os_str().to_string_lossy()))
+        });
+        if structural && relevant {
+            let _ = handle.emit("folder-changed", event_root.clone());
+        }
+    })
+    .map_err(|error| error.to_string())?;
+    watcher
+        .watch(Path::new(&root), RecursiveMode::Recursive)
+        .map_err(|error| error.to_string())?;
+    *state.folder_watcher.lock().unwrap() = Some(watcher);
+    Ok(())
+}
+
+#[tauri::command]
+fn unwatch_folder(state: State<AppState>) {
+    *state.folder_watcher.lock().unwrap() = None;
+}
+
+#[tauri::command]
+fn read_text(path: String) -> Result<String, String> {
+    fs::read(&path)
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn path_exists(path: String) -> bool {
+    Path::new(&path).is_file()
+}
+
+fn create_watcher(app: &AppHandle) -> notify::Result<FileWatcher> {
+    let handle = app.clone();
+    let watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
+        let Ok(event) = result else { return };
+        let state = handle.state::<AppState>();
+        let changed: Vec<String> = {
+            let guard = state.watcher.lock().unwrap();
+            let Some(file_watcher) = guard.as_ref() else { return };
+            event
+                .paths
+                .iter()
+                .filter(|path| file_watcher.files.contains(*path))
+                .map(|path| path.to_string_lossy().into_owned())
+                .collect()
+        };
+        for path in changed {
+            let _ = handle.emit("file-changed", path);
+        }
+    })?;
+    Ok(FileWatcher {
+        watcher,
+        files: HashSet::new(),
+        directories: HashMap::new(),
+    })
+}
+
+// 편집기는 저장할 때 임시 파일로 바꿔치기하는 경우가 많아, 파일이 아니라 상위 폴더를 감시한다
+#[tauri::command]
+fn watch_file(app: AppHandle, state: State<AppState>, path: String) -> Result<(), String> {
+    let file = PathBuf::from(&path);
+    let Some(directory) = file.parent().map(Path::to_path_buf) else {
+        return Ok(());
+    };
+    let mut guard = state.watcher.lock().unwrap();
+    if guard.is_none() {
+        *guard = Some(create_watcher(&app).map_err(|error| error.to_string())?);
+    }
+    let file_watcher = guard.as_mut().unwrap();
+    if !file_watcher.files.insert(file) {
+        return Ok(());
+    }
+    let count = file_watcher.directories.entry(directory.clone()).or_insert(0);
+    if *count == 0 {
+        file_watcher
+            .watcher
+            .watch(&directory, RecursiveMode::NonRecursive)
+            .map_err(|error| error.to_string())?;
+    }
+    *count += 1;
+    Ok(())
+}
+
+#[tauri::command]
+fn unwatch_file(state: State<AppState>, path: String) {
+    let file = PathBuf::from(&path);
+    let mut guard = state.watcher.lock().unwrap();
+    let Some(file_watcher) = guard.as_mut() else { return };
+    if !file_watcher.files.remove(&file) {
+        return;
+    }
+    let Some(directory) = file.parent().map(Path::to_path_buf) else { return };
+    if let Some(count) = file_watcher.directories.get_mut(&directory) {
+        *count -= 1;
+        if *count == 0 {
+            file_watcher.directories.remove(&directory);
+            let _ = file_watcher.watcher.unwatch(&directory);
+        }
+    }
+}
+
+fn find_in_tree(root: &Path, file_name: &str, depth: usize) -> Option<PathBuf> {
+    let candidate = root.join(file_name);
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    if depth == 0 {
+        return None;
+    }
+    let mut directories: Vec<PathBuf> = fs::read_dir(root)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .map(|name| !name.starts_with('.') && name != "node_modules" && name != "target")
+                .unwrap_or(false)
+        })
+        .collect();
+    directories.sort();
+    directories
+        .iter()
+        .find_map(|directory| find_in_tree(directory, file_name, depth - 1))
+}
+
+fn is_vault_root(directory: &Path) -> bool {
+    directory.join(".obsidian").is_dir() || directory.join(".git").exists()
+}
+
+// [[이름]] 은 같은 폴더부터 찾고, 없으면 상위 폴더로 올라가며(볼트·저장소 루트에서 멈춤) 하위 폴더까지 찾는다
+#[tauri::command]
+fn resolve_wikilink(from: String, target: String) -> Option<String> {
+    let target = target.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let file_names: Vec<String> = if Path::new(target).extension().is_some() {
+        vec![target.to_string()]
+    } else {
+        vec![format!("{target}.md"), format!("{target}.markdown")]
+    };
+    let mut directory = Path::new(&from).parent()?.to_path_buf();
+    for _ in 0..=WIKILINK_ANCESTOR_LEVELS {
+        for file_name in &file_names {
+            if let Some(found) = find_in_tree(&directory, file_name, WIKILINK_SEARCH_DEPTH) {
+                return Some(found.to_string_lossy().into_owned());
+            }
+        }
+        if is_vault_root(&directory) {
+            break;
+        }
+        match directory.parent() {
+            Some(parent) => directory = parent.to_path_buf(),
+            None => break,
+        }
+    }
+    None
+}
+
+fn menu_item(app: &AppHandle, id: &str, label: &str, accelerator: Option<&str>) -> tauri::Result<MenuItem<Wry>> {
+    let builder = MenuItemBuilder::with_id(id, label);
+    match accelerator {
+        Some(accelerator) => builder.accelerator(accelerator).build(app),
+        None => builder.build(app),
+    }
+}
+
+fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
+    let reveal_label = if cfg!(target_os = "macos") { "Finder에서 보기" } else { "폴더에서 보기" };
+
+    let file_menu = SubmenuBuilder::new(app, "파일")
+        .item(&menu_item(app, "open", "열기…", Some("CmdOrCtrl+O"))?)
+        .item(&menu_item(app, "open-folder", "폴더 열기…", Some("CmdOrCtrl+Alt+O"))?)
+        .item(&menu_item(app, "quick-open", "빠른 열기(폴더 안 파일 찾기)…", Some("CmdOrCtrl+P"))?)
+        .item(&menu_item(app, "close-folder", "폴더 닫기", None)?)
+        .separator()
+        .item(&menu_item(app, "reopen-closed", "닫은 탭 다시 열기", Some("CmdOrCtrl+Shift+T"))?)
+        .separator()
+        .item(&menu_item(app, "close-tab", "탭 닫기", Some("CmdOrCtrl+W"))?)
+        .separator()
+        .item(&menu_item(app, "reveal", reveal_label, Some("CmdOrCtrl+Shift+R"))?)
+        .item(&menu_item(app, "copy-path", "파일 경로 복사", Some("CmdOrCtrl+Alt+C"))?)
+        .build()?;
+
+    let edit_menu = SubmenuBuilder::new(app, "편집")
+        .item(&PredefinedMenuItem::undo(app, Some("실행 취소"))?)
+        .item(&PredefinedMenuItem::redo(app, Some("실행 복귀"))?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, Some("잘라내기"))?)
+        .item(&PredefinedMenuItem::copy(app, Some("복사하기"))?)
+        .item(&PredefinedMenuItem::paste(app, Some("붙여넣기"))?)
+        .item(&PredefinedMenuItem::select_all(app, Some("전체 선택"))?)
+        .separator()
+        .item(&menu_item(app, "find", "찾기…", Some("CmdOrCtrl+F"))?)
+        .item(&menu_item(app, "find-next", "다음 찾기", Some("CmdOrCtrl+G"))?)
+        .item(&menu_item(app, "find-previous", "이전 찾기", Some("CmdOrCtrl+Shift+G"))?)
+        .build()?;
+
+    let theme_menu = SubmenuBuilder::new(app, "테마")
+        .item(&menu_item(app, "theme-auto", "시스템 설정 따르기", None)?)
+        .item(&menu_item(app, "theme-light", "라이트", None)?)
+        .item(&menu_item(app, "theme-dark", "다크", None)?)
+        .separator()
+        .item(&menu_item(app, "theme-cycle", "테마 바꾸기", Some("CmdOrCtrl+Shift+L"))?)
+        .build()?;
+
+    let view_menu = SubmenuBuilder::new(app, "보기")
+        .item(&menu_item(app, "toggle-sidebar", "사이드바 보기/숨기기", Some("CmdOrCtrl+B"))?)
+        .item(&menu_item(app, "reveal-in-sidebar", "사이드바에서 현재 파일 찾기", Some("CmdOrCtrl+Shift+E"))?)
+        .separator()
+        .item(&menu_item(app, "reload", "다시 읽기", Some("CmdOrCtrl+R"))?)
+        .separator()
+        .item(&menu_item(app, "layout-picker", "배치 고르기…", Some("CmdOrCtrl+Alt+L"))?)
+        .item(&menu_item(app, "layout-lock", "배치 잠금/해제", None)?)
+        .item(&menu_item(app, "split", "칸 추가(오른쪽)", Some("CmdOrCtrl+Backslash"))?)
+        .item(&menu_item(app, "split-left", "칸 추가(왼쪽)", None)?)
+        .item(&menu_item(app, "unsplit", "칸 하나로 합치기", Some("CmdOrCtrl+Shift+Backslash"))?)
+        .item(&menu_item(app, "split-orientation", "2칸 좌우/상하 전환", Some("CmdOrCtrl+Alt+Backslash"))?)
+        .item(&menu_item(app, "pane-next", "다음 칸으로", Some("CmdOrCtrl+Alt+Right"))?)
+        .item(&menu_item(app, "pane-previous", "이전 칸으로", Some("CmdOrCtrl+Alt+Left"))?)
+        .item(&menu_item(app, "move-tab-next-pane", "탭을 다음 칸으로 보내기", Some("CmdOrCtrl+Alt+Shift+Right"))?)
+        .item(&menu_item(app, "move-tab-previous-pane", "탭을 이전 칸으로 보내기", Some("CmdOrCtrl+Alt+Shift+Left"))?)
+        .separator()
+        .item(&menu_item(app, "tab-next", "다음 탭", Some("CmdOrCtrl+Shift+BracketRight"))?)
+        .item(&menu_item(app, "tab-previous", "이전 탭", Some("CmdOrCtrl+Shift+BracketLeft"))?)
+        .separator()
+        .item(&menu_item(app, "outline", "목차 보기", Some("CmdOrCtrl+Shift+O"))?)
+        .separator()
+        .item(&menu_item(app, "zoom-in", "확대", Some("CmdOrCtrl+Equal"))?)
+        .item(&menu_item(app, "zoom-out", "축소", Some("CmdOrCtrl+Minus"))?)
+        .item(&menu_item(app, "zoom-reset", "실제 크기", Some("CmdOrCtrl+0"))?)
+        .separator()
+        .item(&theme_menu)
+        .separator()
+        .item(&menu_item(app, "shortcuts", "단축키 보기", Some("CmdOrCtrl+Slash"))?)
+        .build()?;
+
+    let mut submenus: Vec<Submenu<Wry>> = Vec::new();
+    if cfg!(target_os = "macos") {
+        submenus.push(
+            SubmenuBuilder::new(app, "MD Viewer")
+                .item(&PredefinedMenuItem::about(app, Some("MD Viewer에 관하여"), None)?)
+                .separator()
+                .item(&PredefinedMenuItem::services(app, Some("서비스"))?)
+                .separator()
+                .item(&PredefinedMenuItem::hide(app, Some("MD Viewer 가리기"))?)
+                .item(&PredefinedMenuItem::hide_others(app, Some("기타 가리기"))?)
+                .item(&PredefinedMenuItem::show_all(app, Some("모두 보기"))?)
+                .separator()
+                .item(&PredefinedMenuItem::quit(app, Some("MD Viewer 종료"))?)
+                .build()?,
+        );
+    }
+    submenus.push(file_menu);
+    submenus.push(edit_menu);
+    submenus.push(view_menu);
+    if cfg!(target_os = "macos") {
+        submenus.push(
+            SubmenuBuilder::new(app, "윈도우")
+                .item(&PredefinedMenuItem::minimize(app, Some("최소화"))?)
+                .item(&PredefinedMenuItem::maximize(app, Some("확대/축소"))?)
+                .item(&PredefinedMenuItem::fullscreen(app, Some("전체 화면"))?)
+                .build()?,
+        );
+    }
+    let references: Vec<&dyn IsMenuItem<Wry>> = submenus.iter().map(|submenu| submenu as &dyn IsMenuItem<Wry>).collect();
+    Menu::with_items(app, &references)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+
+    #[cfg(any(target_os = "macos", windows, target_os = "linux"))]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            deliver(app, open_request_from_args(argv.into_iter().skip(1)));
+            focus_main_window(app);
+        }));
+    }
+
+    let app = builder
         .plugin(tauri_plugin_opener::init())
-        .invoke_handler(tauri::generate_handler![greet])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .plugin(tauri_plugin_dialog::init())
+        .manage(AppState {
+            queue: Mutex::new(OpenQueue::default()),
+            watcher: Mutex::new(None),
+            folder_watcher: Mutex::new(None),
+        })
+        .setup(|app| {
+            let handle = app.handle().clone();
+            app.set_menu(build_menu(&handle)?)?;
+            app.on_menu_event(|app, event| {
+                let _ = app.emit("menu", event.id().0.clone());
+            });
+            deliver(&handle, open_request_from_args(std::env::args().skip(1)));
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            frontend_ready,
+            read_text,
+            path_exists,
+            watch_file,
+            unwatch_file,
+            resolve_wikilink,
+            list_markdown_tree,
+            classify_paths,
+            watch_folder,
+            unwatch_folder
+        ])
+        .build(tauri::generate_context!())
+        .expect("MD Viewer 를 시작하지 못했습니다");
+
+    app.run(|_app, _event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Opened { urls } = &_event {
+            let paths = urls.iter().filter_map(|url| url.to_file_path().ok());
+            deliver(_app, open_request_from(paths));
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temporary_tree(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("md-viewer-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("notes/deep")).unwrap();
+        fs::create_dir_all(root.join(".obsidian")).unwrap();
+        fs::write(root.join("notes/current.md"), "# current").unwrap();
+        fs::write(root.join("notes/deep/target.md"), "# target").unwrap();
+        fs::write(root.join("top.md"), "# top").unwrap();
+        root
+    }
+
+    #[test]
+    fn wikilink_resolves_from_subfolder_and_vault_root() {
+        let root = temporary_tree("wikilink");
+        let from = root.join("notes/current.md").to_string_lossy().into_owned();
+        let deep = resolve_wikilink(from.clone(), "target".into()).unwrap();
+        assert!(deep.ends_with("notes/deep/target.md"));
+        let top = resolve_wikilink(from.clone(), "top".into()).unwrap();
+        assert!(top.ends_with("top.md"));
+        assert!(resolve_wikilink(from, "missing".into()).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn open_request_splits_files_and_folder_and_skips_flags() {
+        let root = temporary_tree("args");
+        let file = root.join("top.md").to_string_lossy().into_owned();
+        let folder = root.join("notes").to_string_lossy().into_owned();
+        let request = open_request_from_args(vec!["--flag".into(), file, "/nope/missing.md".into(), folder]);
+        assert_eq!(request.files.len(), 1);
+        assert!(request.folder.unwrap().ends_with("notes"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn tree_keeps_only_markdown_and_skips_hidden_and_empty_folders() {
+        let root = temporary_tree("tree");
+        fs::create_dir_all(root.join("empty")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("node_modules/pkg/readme.md"), "x").unwrap();
+        fs::write(root.join(".obsidian/hidden.md"), "x").unwrap();
+        fs::write(root.join("image.png"), "x").unwrap();
+        let mut budget = TREE_ENTRY_LIMIT;
+        let tree = build_tree(&root, &mut budget);
+        let names: Vec<&str> = tree.iter().map(|node| node.name.as_str()).collect();
+        assert_eq!(names, vec!["notes", "top.md"]);
+        let notes = tree[0].children.as_ref().unwrap();
+        assert_eq!(notes.iter().map(|node| node.name.as_str()).collect::<Vec<_>>(), vec!["deep", "current.md"]);
+        let _ = fs::remove_dir_all(root);
+    }
 }

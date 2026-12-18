@@ -1,7 +1,65 @@
-# Tauri + Vanilla TS
+# MD Viewer
 
-This template should help get you started developing with Tauri in vanilla HTML, CSS and Typescript.
+가벼운 마크다운 뷰어. 여러 문서를 탭으로 열고, 화면을 나눠 나란히 본다. 본문 스타일은 [water.css](https://watercss.kognise.dev/)(라이트/다크).
 
-## Recommended IDE Setup
+Tauri 2(Rust + 각 OS 내장 웹뷰)로 만들어 macOS·Windows·Linux 를 같은 코드로 지원한다. 지금은 macOS 판을 먼저 다듬는 중이다.
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+## 기능
+
+- **폴더(볼트)**: 폴더를 열면 왼쪽 사이드바에 md 파일 트리. 숨김 폴더·`node_modules`·md 없는 폴더는 뺀다. 파일 이름으로 거르기, 접고 펼친 상태·최근 폴더 기억, 폴더 안 파일이 생기거나 지워지면 트리 자동 갱신. `⌘P` 빠른 열기, `⌘`+클릭은 옆 분할 창에 열기
+- **Finder 연동**: .md 기본 앱으로 지정 가능, 폴더 우클릭 → 다음으로 열기 → MD Viewer, Dock 아이콘에 파일·폴더 끌어다 놓기
+- **탭**: 여러 파일을 탭으로 열기, 끌어서 순서 바꾸기, 가운데 버튼 클릭으로 닫기, 닫은 탭 다시 열기
+- **화면 분할(배치)**: 탭 바 오른쪽 배치 버튼(`⌘⌥L`)으로 1칸·좌우 2칸·상하 2칸·좌우 3칸·2×2·사용자 지정 중 선택. 고정 배치는 경계선을 끌어 비율 조절(두 번 누르면 같은 크기), 사용자 지정은 열 수 −/+ 와 칸 오른쪽 아래 모서리 끌기로 칸마다 크기(빈자리 자동 채우기), 최대 6칸. 배치마다 마지막 비율 기억, 배치 잠금. 칸을 줄이면 탭은 남는 칸으로 합쳐진다. 배치를 바꾸는 동안 문서 글자는 선택·끌기가 막힌다. 탭을 본문 왼쪽·오른쪽 1/4 에 놓으면 그쪽에 새 칸. safety-management-ui 의 모니터 분할·영상 벽 사용자 지정 방식을 따랐다
+- **렌더링**: GFM 표·체크박스·각주, 코드 색(highlight.js), Mermaid, YAML 머리말을 표로, Obsidian 안내 상자(`> [!note]`)·`[[위키링크]]`·`![[그림.png]]`, 상대 경로 이미지·링크
+- **자동 새로 고침**: 열어 둔 파일이 바뀌면 스크롤 위치를 지킨 채 다시 그린다
+- **찾기·목차**: 문서 안 찾기, 제목 목록으로 이동
+- **세션 복원**: 다시 켜면 열어 두었던 탭·분할 상태로 돌아온다
+- **안전**: 문서 안 HTML 은 DOMPurify 로 정화해 스크립트가 실행되지 않는다
+
+## 단축키
+
+macOS 는 ⌘, Windows·Linux 는 Ctrl. 앱 안에서 `⌘/` 로 전체 목록을 볼 수 있다.
+
+| 단축키 | 동작 |
+|---|---|
+| `⌘O` | 파일 열기 |
+| `⌘⌥O` · `⌘P` | 폴더 열기 · 빠른 열기(폴더 안 파일 이름으로 찾기) |
+| `⌘B` · `⌘⇧E` | 사이드바 보기/숨기기 · 사이드바에서 현재 파일 찾기 |
+| `⌘W` / `⌘⇧T` | 탭 닫기 / 닫은 탭 다시 열기 |
+| `⌘⇧]` `⌘⇧[` · `⌃Tab` `⌃⇧Tab` | 다음 / 이전 탭 |
+| `⌘1`~`⌘8` / `⌘9` | n번째 탭 / 마지막 탭 |
+| `⌘⌥L` | 배치 고르기·사용자 지정·잠금 |
+| `⌘\` | 칸 추가(현재 문서를 오른쪽 새 칸에) |
+| `⌘⇧\` | 칸 하나로 합치기 |
+| `⌘⌥\` | 2칸 좌우/상하 전환 |
+| `⌘⌥→` `⌘⌥←` | 다음 / 이전 분할 창으로 |
+| `⌘⌥⇧→` `⌘⌥⇧←` | 탭을 다음 / 이전 칸으로 보내기 |
+| `⌘F` · `⌘G` `⌘⇧G` | 찾기 · 다음 / 이전 |
+| `⌘⇧O` | 목차 |
+| `⌘R` | 다시 읽기 |
+| `⌘=` `⌘-` `⌘0` | 확대 / 축소 / 실제 크기 |
+| `⌘⇧L` | 테마 바꾸기(시스템 → 라이트 → 다크) |
+| `⌘⇧R` · `⌘⌥C` | Finder에서 보기 · 파일 경로 복사 |
+
+## 개발
+
+```bash
+npm install
+npm run tauri dev        # 개발 실행
+npm test                 # 단위 테스트(vitest)
+cd src-tauri && cargo test   # Rust 단위 테스트
+npm run tauri build -- --bundles app   # macOS .app
+```
+
+예시 문서는 `samples/feature-tour.md`.
+
+## 구조
+
+| 경로 | 내용 |
+|---|---|
+| `src-tauri/src/lib.rs` | 파일 받기(더블클릭·인자·단일 실행), 파일 감시, 위키링크 찾기, 메뉴 |
+| `src/sidebar.ts` | 폴더 트리 사이드바, 빠른 열기용 퍼지 매칭 |
+| `src/layout.ts` | 배치 계산(사전 정의 배치, 빈자리 채우기, 칸 수에 따른 배치 결정) |
+| `src/main.ts` | 탭·분할 창 상태, 끌어 옮기기, 찾기·목차, 세션, 단축키 |
+| `src/render.ts` | markdown-it 설정, 머리말·안내 상자·위키링크·Mermaid |
+| `src/doc-styles.ts` | water.css 를 탭별 Shadow DOM 에 맞게 변환 |

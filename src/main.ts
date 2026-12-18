@@ -12,10 +12,9 @@ import { Finder, type FindResult } from "./find";
 import { basename, dirname, isExternalUrl, isMarkdownPath, resolvePath } from "./paths";
 import { renderMarkdown, renderMermaid, showMermaidSource, slugify, upgradeCallouts } from "./render";
 import {
+  DEFAULT_SETTINGS,
   DOC_FONTS,
   DOC_WIDTHS,
-  type DocFont,
-  type DocWidth,
   ignoredFolderList,
   loadSettings,
   onSettingsChangedElsewhere,
@@ -2054,48 +2053,55 @@ function applySettingsChange(previous: Settings): void {
   else if (previous.hideMdExtension !== settings.hideMdExtension) sidebar.render();
 }
 
-function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
+/* 설정 창 - IntelliJ(JetBrains) 설정 창 방식: 왼쪽 검색·분류, 오른쪽 분류 이름·구분선으로 묶은 항목,
+   아래 기본값으로 되돌리기·취소·적용·확인. 바꾼 값은 적용/확인 때 반영하고, 아직 적용 안 한 항목은 이름을 파랗게 표시한다 */
+
+interface SettingsDraft extends Settings {
+  themeMode: ThemeMode;
+  zoomIndex: number;
+}
+type DraftKey = keyof SettingsDraft;
+
+type FieldSpec =
+  | { kind: "checkbox"; key: DraftKey; label: string; help?: string }
+  | { kind: "select"; key: DraftKey; label: string; help?: string; options: [string, string][] }
+  | { kind: "text"; key: DraftKey; label: string; help?: string; placeholder?: string }
+  | { kind: "custom"; label: string; help?: string; render: () => HTMLElement };
+
+interface GroupSpec {
+  title: string;
+  fields: FieldSpec[];
+}
+
+interface PageSpec {
+  id: string;
+  title: string;
+  groups: GroupSpec[];
+}
+
+function currentDraft(): SettingsDraft {
+  return { ...settings, themeMode: state.themeMode, zoomIndex: state.zoomIndex };
+}
+
+function defaultDraft(): SettingsDraft {
+  return { ...DEFAULT_SETTINGS, themeMode: "auto", zoomIndex: DEFAULT_ZOOM_INDEX };
+}
+
+function applyDraft(draft: SettingsDraft): void {
+  const { themeMode, zoomIndex, ...rest } = draft;
   const previous = settings;
-  settings = { ...settings, [key]: value };
+  settings = rest;
   saveSettings(settings);
   applySettingsChange(previous);
-}
-
-// 스위치 줄만 줄 전체를 눌러 켜고 끈다(버튼이 든 줄을 label 로 감싸면 설명 글자만 눌러도 버튼이 눌린다)
-function settingRow(title: string, description: string, control: HTMLElement): HTMLElement {
-  const row = document.createElement(control instanceof HTMLInputElement && control.type === "checkbox" ? "label" : "div");
-  row.className = "setting-row";
-  const text = document.createElement("div");
-  text.className = "setting-text";
-  const titleElement = document.createElement("div");
-  titleElement.className = "setting-title";
-  titleElement.textContent = title;
-  text.append(titleElement);
-  if (description) {
-    const descriptionElement = document.createElement("div");
-    descriptionElement.className = "setting-description";
-    descriptionElement.textContent = description;
-    text.append(descriptionElement);
+  if (themeMode !== state.themeMode) {
+    state.themeMode = themeMode;
+    localStorage.setItem(STORAGE.theme, themeMode);
+    applyTheme(true);
   }
-  row.append(text, control);
-  return row;
-}
-
-function toggleControl(checked: boolean, onChange: (checked: boolean) => void): HTMLElement {
-  const input = document.createElement("input");
-  input.type = "checkbox";
-  input.className = "switch";
-  input.checked = checked;
-  input.addEventListener("change", () => onChange(input.checked));
-  return input;
-}
-
-function selectControl<T extends string>(options: [T, string][], value: T, onChange: (value: T) => void): HTMLElement {
-  const select = document.createElement("select");
-  select.className = "setting-select";
-  for (const [optionValue, label] of options) select.append(new Option(label, optionValue, false, optionValue === value));
-  select.addEventListener("change", () => onChange(select.value as T));
-  return select;
+  if (zoomIndex !== state.zoomIndex) {
+    state.zoomIndex = zoomIndex;
+    applyZoom(false);
+  }
 }
 
 interface DefaultAppStatus {
@@ -2112,129 +2118,77 @@ function handlerLabel(handler: string | null): string {
     "com.apple.dt.xcode": "Xcode",
     "md.obsidian": "Obsidian",
     "org.sbarex.qlmarkdown": "QLMarkdown",
+    "com.microsoft.word": "Word",
   };
   return known[handler.toLowerCase()] ?? handler;
 }
 
-// 설정 > 일반의 기본 앱 줄 - 확장자별 지금 기본 앱을 보여 주고, 버튼 하나로 모두 MDFolio 로 바꾼다
-function defaultAppRow(): HTMLElement {
-  const control = document.createElement("div");
-  control.className = "default-app-control";
-  const row = settingRow("기본 앱", "불러오는 중…", control);
-  const description = row.querySelector(".setting-description") as HTMLElement;
-  const render = (status: DefaultAppStatus) => {
-    control.replaceChildren();
-    if (!status.supported) {
-      description.textContent = "이 OS 에서는 시스템 설정의 기본 앱 화면에서 .md 파일을 MDFolio 로 지정해 주세요";
+// 기본 앱 지정은 바로 시스템에 적용되는 동작이라 적용/확인과 따로 움직인다
+function defaultAppControl(): HTMLElement {
+  const box = document.createElement("div");
+  box.className = "jb-default-app";
+  const status = document.createElement("div");
+  status.className = "jb-help";
+  status.textContent = "확인하는 중…";
+  const action = document.createElement("div");
+  box.append(action, status);
+  const render = (current: DefaultAppStatus) => {
+    action.replaceChildren();
+    if (!current.supported) {
+      status.textContent = "이 OS 에서는 시스템 설정의 기본 앱 화면에서 .md 파일을 MDFolio 로 지정해 주세요";
       return;
     }
-    description.textContent = status.extensions.map((item) => `.${item.extension}: ${item.isDefault ? APP_NAME : handlerLabel(item.handler)}`).join(" · ");
-    if (status.isDefault) {
+    status.textContent = current.extensions.map((item) => `.${item.extension}: ${item.isDefault ? APP_NAME : handlerLabel(item.handler)}`).join("  ·  ");
+    if (current.isDefault) {
       const done = document.createElement("span");
-      done.className = "default-app-done";
-      done.textContent = "기본 앱입니다 ✓";
-      control.append(done);
+      done.className = "jb-ok";
+      done.textContent = `✓ ${APP_NAME} 가 .md 기본 앱입니다`;
+      action.append(done);
       return;
     }
     const button = document.createElement("button");
-    button.className = "setting-button primary";
-    button.textContent = `${APP_NAME}로 지정`;
+    button.className = "jb-button";
+    button.textContent = `${APP_NAME} 를 기본 앱으로 지정`;
     button.addEventListener("click", () => {
       button.disabled = true;
       void invoke<DefaultAppStatus>("make_default_app")
         .then((next) => {
           render(next);
-          showToast(next.isDefault ? `.md 파일을 이제 ${APP_NAME}로 엽니다` : "일부 확장자를 바꾸지 못했습니다");
+          showToast(next.isDefault ? `.md 파일을 이제 ${APP_NAME} 로 엽니다` : "일부 확장자를 바꾸지 못했습니다");
         })
         .catch((error) => {
           button.disabled = false;
           showToast(String(error));
         });
     });
-    control.append(button);
+    action.append(button);
   };
   void invoke<DefaultAppStatus>("default_app_status")
     .then(render)
-    .catch((error) => (description.textContent = `확인하지 못했습니다: ${error}`));
-  return row;
+    .catch((error) => (status.textContent = `확인하지 못했습니다: ${error}`));
+  return box;
 }
 
-const SETTINGS_SECTIONS = [
-  ["general", "일반"],
-  ["view", "보기"],
-  ["folder", "폴더"],
-  ["about", "정보"],
-] as const;
-type SettingsSection = (typeof SETTINGS_SECTIONS)[number][0];
+function aboutControl(): HTMLElement {
+  const text = document.createElement("span");
+  text.textContent = APP_NAME;
+  void Promise.all([getName(), getVersion()]).then(([name, version]) => (text.textContent = `${name} ${version}`));
+  return text;
+}
 
-function settingsSection(section: SettingsSection): HTMLElement[] {
-  if (section === "general") {
-    return [
-      defaultAppRow(),
-      settingRow("시작할 때 지난 탭·배치 복원", "앱을 다시 켜면 첫 창에 열어 두었던 탭과 칸 배치를 되살립니다", toggleControl(settings.restoreSession, (checked) => updateSetting("restoreSession", checked))),
-      settingRow("파일이 바뀌면 자동으로 다시 읽기", "다른 편집기에서 저장하면 스크롤 위치를 지킨 채 다시 그립니다", toggleControl(settings.autoReload, (checked) => updateSetting("autoReload", checked))),
-    ];
-  }
-  if (section === "view") {
-    return [
-      settingRow("테마", "", selectControl(THEME_ORDER.map((mode) => [mode, THEME_LABELS[mode]] as [ThemeMode, string]), state.themeMode, (mode) => setThemeMode(mode))),
-      settingRow(
-        "글자 크기",
-        `${formatKeys("Mod+= / Mod+- / Mod+0")} 으로도 바꿀 수 있습니다`,
-        selectControl(
-          ZOOM_STEPS.map((zoom, index) => [String(index), `${Math.round(zoom * 100)}%`] as [string, string]),
-          String(state.zoomIndex),
-          (index) => {
-            state.zoomIndex = Number(index);
-            applyZoom(false);
-          },
-        ),
-      ),
-      settingRow("본문 폭", "문서 본문의 최대 너비", selectControl(Object.entries(DOC_WIDTHS).map(([key, width]) => [key as DocWidth, width.label] as [DocWidth, string]), settings.docWidth, (width) => updateSetting("docWidth", width))),
-      settingRow("본문 글꼴", "", selectControl(Object.entries(DOC_FONTS).map(([key, font]) => [key as DocFont, font.label] as [DocFont, string]), settings.docFont, (font) => updateSetting("docFont", font))),
-      settingRow("코드 블록 줄바꿈", "켜면 긴 코드 줄을 가로 스크롤 대신 다음 줄로 넘깁니다", toggleControl(settings.codeWrap, (checked) => updateSetting("codeWrap", checked))),
-      settingRow("Mermaid 다이어그램 그리기", "끄면 다이어그램 대신 원문 코드를 보여 줍니다", toggleControl(settings.mermaid, (checked) => updateSetting("mermaid", checked))),
-    ];
-  }
-  if (section === "folder") {
-    const ignored = document.createElement("input");
-    ignored.className = "setting-input";
-    ignored.value = settings.ignoredFolders;
-    ignored.placeholder = "node_modules, dist";
-    ignored.addEventListener("change", () => updateSetting("ignoredFolders", ignored.value));
-    return [
-      settingRow("숨김 폴더·파일 보이기", "점(.)으로 시작하는 폴더·파일(.obsidian 등)도 트리에 보입니다", toggleControl(settings.showHidden, (checked) => updateSetting("showHidden", checked))),
-      settingRow("트리에서 뺄 폴더", "쉼표로 구분, 이름이 정확히 같은 폴더를 뺍니다", ignored),
-      settingRow(".md 확장자 숨기기", "트리에 파일 이름만 보입니다", toggleControl(settings.hideMdExtension, (checked) => updateSetting("hideMdExtension", checked))),
-    ];
-  }
-  const about = document.createElement("div");
-  about.className = "setting-about";
-  about.textContent = APP_NAME;
-  void Promise.all([getName(), getVersion()]).then(([name, version]) => (about.textContent = `${name} ${version}`));
-  const shortcutsButton = document.createElement("button");
-  shortcutsButton.className = "setting-button";
-  shortcutsButton.textContent = "단축키 보기";
-  shortcutsButton.addEventListener("click", showShortcuts);
-  const licensesButton = document.createElement("button");
-  licensesButton.className = "setting-button";
-  licensesButton.textContent = "열기";
-  licensesButton.addEventListener("click", () => {
-    closeOverlay();
-    void resolveResource("THIRD_PARTY_LICENSES.md")
-      .then((path) => openFile(path))
-      .catch((error) => showToast(`라이선스 고지문을 열지 못했습니다: ${error}`));
-  });
-  const resetButton = document.createElement("button");
-  resetButton.className = "setting-button danger";
-  resetButton.textContent = "초기화";
-  resetButton.addEventListener("click", () => void resetAppData());
-  return [
-    settingRow("버전", "", about),
-    settingRow("단축키", `${formatKeys("Mod+/")} 로도 볼 수 있습니다`, shortcutsButton),
-    settingRow("오픈소스 라이선스", "앱에 포함된 라이브러리의 저작권·라이선스 고지를 탭으로 엽니다", licensesButton),
-    settingRow("앱 데이터 초기화", "설정·세션(열린 탭·배치)·최근 폴더를 모두 지우고 처음 상태로 다시 엽니다. 파일은 건드리지 않습니다", resetButton),
-  ];
+function actionButton(label: string, onClick: () => void, danger = false): HTMLElement {
+  const button = document.createElement("button");
+  button.className = `jb-button${danger ? " danger" : ""}`;
+  button.textContent = label;
+  button.addEventListener("click", onClick);
+  return button;
+}
+
+function openLicenses(): void {
+  closeOverlay();
+  void resolveResource("THIRD_PARTY_LICENSES.md")
+    .then((path) => openFile(path))
+    .catch((error) => showToast(`라이선스 고지문을 열지 못했습니다: ${error}`));
 }
 
 async function resetAppData(): Promise<void> {
@@ -2250,30 +2204,312 @@ async function resetAppData(): Promise<void> {
   location.reload();
 }
 
-function showSettings(section: SettingsSection = "general"): void {
-  const panel = document.createElement("div");
-  panel.className = "overlay-panel settings-panel";
-  const nav = document.createElement("nav");
-  nav.className = "settings-nav";
-  const content = document.createElement("div");
-  content.className = "settings-content";
-  const render = (current: SettingsSection) => {
-    nav.replaceChildren(
-      ...SETTINGS_SECTIONS.map(([key, label]) => {
-        const button = document.createElement("button");
-        button.textContent = label;
-        button.classList.toggle("active", key === current);
-        button.addEventListener("click", () => render(key));
-        return button;
+function settingsPages(): PageSpec[] {
+  return [
+    {
+      id: "general",
+      title: "일반",
+      groups: [
+        { title: "기본 앱", fields: [{ kind: "custom", label: ".md 파일 기본 앱", render: defaultAppControl }] },
+        {
+          title: "시작",
+          fields: [{ kind: "checkbox", key: "restoreSession", label: "시작할 때 지난 탭·배치 복원", help: "앱을 다시 켜면 첫 창에 열어 두었던 탭과 칸 배치를 되살립니다" }],
+        },
+        {
+          title: "파일",
+          fields: [{ kind: "checkbox", key: "autoReload", label: "파일이 바뀌면 자동으로 다시 읽기", help: "다른 편집기에서 저장하면 스크롤 위치를 지킨 채 다시 그립니다" }],
+        },
+      ],
+    },
+    {
+      id: "appearance",
+      title: "모양",
+      groups: [
+        {
+          title: "테마",
+          fields: [{ kind: "select", key: "themeMode", label: "테마", options: THEME_ORDER.map((mode) => [mode, THEME_LABELS[mode]]) }],
+        },
+        {
+          title: "글자",
+          fields: [
+            {
+              kind: "select",
+              key: "zoomIndex",
+              label: "글자 크기",
+              help: `${formatKeys("Mod+= / Mod+- / Mod+0")} 으로도 바꿀 수 있습니다`,
+              options: ZOOM_STEPS.map((zoom, index) => [String(index), `${Math.round(zoom * 100)}%`]),
+            },
+            { kind: "select", key: "docFont", label: "본문 글꼴", options: Object.entries(DOC_FONTS).map(([key, font]) => [key, font.label]) },
+          ],
+        },
+      ],
+    },
+    {
+      id: "document",
+      title: "문서",
+      groups: [
+        {
+          title: "본문",
+          fields: [{ kind: "select", key: "docWidth", label: "본문 폭", help: "문서 본문의 최대 너비", options: Object.entries(DOC_WIDTHS).map(([key, width]) => [key, width.label]) }],
+        },
+        {
+          title: "코드·다이어그램",
+          fields: [
+            { kind: "checkbox", key: "codeWrap", label: "코드 블록 줄바꿈", help: "긴 코드 줄을 가로 스크롤 대신 다음 줄로 넘깁니다" },
+            { kind: "checkbox", key: "mermaid", label: "Mermaid 다이어그램 그리기", help: "끄면 다이어그램 대신 원문 코드를 보여 줍니다" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "folder",
+      title: "폴더",
+      groups: [
+        {
+          title: "폴더 트리",
+          fields: [
+            { kind: "checkbox", key: "showHidden", label: "숨김 폴더·파일 보이기", help: "점(.)으로 시작하는 폴더·파일(.obsidian 등)도 트리에 보입니다" },
+            { kind: "text", key: "ignoredFolders", label: "뺄 폴더", help: "쉼표로 구분, 이름이 정확히 같은 폴더를 트리에서 뺍니다", placeholder: "node_modules, dist" },
+            { kind: "checkbox", key: "hideMdExtension", label: ".md 확장자 숨기기", help: "트리에 파일 이름만 보입니다" },
+          ],
+        },
+      ],
+    },
+    {
+      id: "about",
+      title: "정보",
+      groups: [
+        { title: APP_NAME, fields: [{ kind: "custom", label: "버전", render: aboutControl }] },
+        {
+          title: "도움말",
+          fields: [
+            { kind: "custom", label: "단축키", help: `${formatKeys("Mod+/")} 로도 볼 수 있습니다`, render: () => actionButton("단축키 보기", showShortcuts) },
+            { kind: "custom", label: "오픈소스 라이선스", help: "앱에 포함된 라이브러리의 저작권·라이선스 고지를 탭으로 엽니다", render: () => actionButton("열기", openLicenses) },
+          ],
+        },
+        {
+          title: "데이터",
+          fields: [
+            {
+              kind: "custom",
+              label: "앱 데이터 초기화",
+              help: "설정·세션(열린 탭·배치)·최근 폴더를 모두 지우고 처음 상태로 다시 엽니다. 파일은 건드리지 않습니다",
+              render: () => actionButton("초기화…", () => void resetAppData(), true),
+            },
+          ],
+        },
+      ],
+    },
+  ];
+}
+
+function searchText(group: GroupSpec, field: FieldSpec): string {
+  return `${group.title} ${field.label} ${field.help ?? ""}`.toLowerCase();
+}
+
+// 검색어와 맞는 글자를 <mark> 로 감싼다(글자 단위라 HTML 을 다루지 않는다)
+function highlighted(text: string, query: string): DocumentFragment {
+  const fragment = document.createDocumentFragment();
+  if (!query) {
+    fragment.append(text);
+    return fragment;
+  }
+  const lower = text.toLowerCase();
+  let position = 0;
+  for (let index = lower.indexOf(query); index >= 0; index = lower.indexOf(query, position)) {
+    fragment.append(text.slice(position, index));
+    const mark = document.createElement("mark");
+    mark.textContent = text.slice(index, index + query.length);
+    fragment.append(mark);
+    position = index + query.length;
+  }
+  fragment.append(text.slice(position));
+  return fragment;
+}
+
+function showSettings(pageId = "general"): void {
+  const pages = settingsPages();
+  const saved = currentDraft();
+  let draft = { ...saved };
+  let current = pageId;
+  let query = "";
+
+  const dialog = document.createElement("div");
+  dialog.className = "overlay-panel jb-settings";
+  const side = document.createElement("div");
+  side.className = "jb-side";
+  const search = document.createElement("input");
+  search.className = "jb-search";
+  search.placeholder = "설정 검색";
+  const tree = document.createElement("div");
+  tree.className = "jb-tree";
+  side.append(search, tree);
+  const main = document.createElement("div");
+  main.className = "jb-main";
+  const crumb = document.createElement("div");
+  crumb.className = "jb-crumb";
+  const body = document.createElement("div");
+  body.className = "jb-body";
+  main.append(crumb, body);
+  const footer = document.createElement("div");
+  footer.className = "jb-footer";
+  const resetDefaults = actionButton("기본값으로 되돌리기", () => {
+    draft = { ...draft, ...defaultDraft() };
+    render();
+  });
+  resetDefaults.classList.add("link");
+  const spacer = document.createElement("div");
+  spacer.style.flex = "1";
+  const cancel = actionButton("취소", () => closeOverlay());
+  const apply = actionButton("적용", () => {
+    applyDraft(draft);
+    Object.assign(saved, draft);
+    render();
+  });
+  const ok = actionButton("확인", () => {
+    applyDraft(draft);
+    closeOverlay();
+  });
+  ok.classList.add("primary");
+  footer.append(resetDefaults, spacer, cancel, apply, ok);
+  dialog.append(side, main, footer);
+
+  const isModified = (key: DraftKey) => draft[key] !== saved[key];
+  const matches = (group: GroupSpec, field: FieldSpec) => !query || searchText(group, field).includes(query);
+  const matchCount = (page: PageSpec) =>
+    page.groups.reduce((sum, group) => sum + group.fields.filter((field) => matches(group, field)).length, 0);
+
+  const fieldRow = (field: FieldSpec): HTMLElement => {
+    const row = document.createElement("div");
+    row.className = `jb-row jb-row-${field.kind}`;
+    const label = document.createElement("span");
+    label.className = "jb-label";
+    label.append(highlighted(field.kind === "checkbox" ? field.label : `${field.label}:`, query));
+    if (field.kind !== "custom" && isModified(field.key)) row.classList.add("modified");
+    if (field.kind === "checkbox") {
+      const wrapper = document.createElement("label");
+      wrapper.className = "jb-check";
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = Boolean(draft[field.key]);
+      input.addEventListener("change", () => {
+        (draft as Record<string, unknown>)[field.key] = input.checked;
+        render();
+      });
+      wrapper.append(input, label);
+      row.append(wrapper);
+    } else if (field.kind === "select") {
+      const select = document.createElement("select");
+      select.className = "jb-select";
+      const value = String(draft[field.key]);
+      for (const [optionValue, optionLabel] of field.options) select.append(new Option(optionLabel, optionValue, false, optionValue === value));
+      select.addEventListener("change", () => {
+        const numeric = typeof saved[field.key] === "number";
+        (draft as Record<string, unknown>)[field.key] = numeric ? Number(select.value) : select.value;
+        render();
+      });
+      row.append(label, select);
+    } else if (field.kind === "text") {
+      const input = document.createElement("input");
+      input.className = "jb-text";
+      input.value = String(draft[field.key]);
+      input.placeholder = field.placeholder ?? "";
+      input.addEventListener("input", () => {
+        (draft as Record<string, unknown>)[field.key] = input.value;
+        row.classList.toggle("modified", isModified(field.key));
+        updateFooter();
+        renderTree();
+      });
+      row.append(label, input);
+    } else {
+      row.append(label, field.render());
+    }
+    if (field.help) {
+      const help = document.createElement("div");
+      help.className = "jb-help";
+      help.append(highlighted(field.help, query));
+      row.append(help);
+    }
+    return row;
+  };
+
+  const pageModified = (page: PageSpec) =>
+    page.groups.some((group) => group.fields.some((field) => field.kind !== "custom" && isModified(field.key)));
+
+  const renderTree = () => {
+    tree.replaceChildren(
+      ...pages.map((page) => {
+        const count = matchCount(page);
+        const item = document.createElement("button");
+        item.className = "jb-tree-item";
+        item.classList.toggle("active", page.id === current);
+        item.classList.toggle("dim", Boolean(query) && count === 0);
+        item.classList.toggle("modified", pageModified(page));
+        item.textContent = page.title;
+        if (query && count) {
+          const badge = document.createElement("span");
+          badge.className = "jb-count";
+          badge.textContent = String(count);
+          item.append(badge);
+        }
+        item.addEventListener("click", () => {
+          current = page.id;
+          render();
+        });
+        return item;
       }),
     );
-    const heading = document.createElement("h2");
-    heading.textContent = SETTINGS_SECTIONS.find(([key]) => key === current)![1];
-    content.replaceChildren(heading, ...settingsSection(current));
   };
-  render(section);
-  panel.append(nav, content);
-  openOverlay(panel);
+
+  const updateFooter = () => {
+    const changed = (Object.keys(saved) as DraftKey[]).some(isModified);
+    apply.toggleAttribute("disabled", !changed);
+  };
+
+  const render = () => {
+    if (query && !matchCount(pages.find((page) => page.id === current)!)) {
+      current = pages.find((page) => matchCount(page) > 0)?.id ?? current;
+    }
+    const page = pages.find((candidate) => candidate.id === current)!;
+    crumb.textContent = page.title;
+    const sections: HTMLElement[] = [];
+    for (const group of page.groups) {
+      const fields = group.fields.filter((field) => matches(group, field));
+      if (!fields.length) continue;
+      const section = document.createElement("section");
+      section.className = "jb-group";
+      const title = document.createElement("div");
+      title.className = "jb-group-title";
+      const titleText = document.createElement("span");
+      titleText.append(highlighted(group.title, query));
+      title.append(titleText);
+      section.append(title, ...fields.map(fieldRow));
+      sections.push(section);
+    }
+    if (!sections.length) {
+      const empty = document.createElement("div");
+      empty.className = "jb-empty";
+      empty.textContent = `"${search.value}" 와 맞는 설정이 없습니다`;
+      sections.push(empty);
+    }
+    body.replaceChildren(...sections);
+    renderTree();
+    updateFooter();
+  };
+
+  search.addEventListener("input", () => {
+    query = search.value.trim().toLowerCase();
+    render();
+  });
+  dialog.addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.isComposing && (event.target as HTMLElement).tagName !== "BUTTON") {
+      event.preventDefault();
+      ok.click();
+    }
+  });
+  render();
+  openOverlay(dialog);
+  search.focus();
 }
 
 // 다른 창에서 바꾼 설정·테마·확대를 이 창에도 바로 반영한다

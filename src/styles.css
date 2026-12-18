@@ -92,7 +92,8 @@ body.platform-mac #titlebar { padding-left: 80px; }
 .overlay-panel table { width: 100%; border-collapse: collapse; }
 .overlay-panel td { padding: 4px 6px; }
 .overlay-panel td:first-child { width: 45%; white-space: nowrap; }
-.overlay-panel input { width: 100%; padding: 7px 10px; border: 1px solid var(--chrome-border); border-radius: 6px; background: var(--chrome-bg); color: inherit; font: inherit; outline: none; margin-bottom: 8px; }
+/* 목차·빠른 열기 맨 위 입력칸에만 - 설정 창 안의 체크박스·입력칸까지 꽉 차게 늘어나던 문제 */
+.overlay-panel > input { width: 100%; padding: 7px 10px; border: 1px solid var(--chrome-border); border-radius: 6px; background: var(--chrome-bg); color: inherit; font: inherit; outline: none; margin-bottom: 8px; }
 .outline-item { padding: 5px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .outline-item.selected { background: var(--accent); color: #fff; }
 
@@ -170,26 +171,49 @@ body.layout-editing .doc-host { pointer-events: none; user-select: none; -webkit
 .pane-actions .pane-grip { cursor: grab; }
 body.layout-editing .pane-actions .pane-grip { cursor: grabbing; }
 
-.settings-panel { display: flex; width: min(720px, 94vw); height: min(520px, 80vh); padding: 0; overflow: hidden; }
-.settings-nav { display: flex; flex-direction: column; gap: 2px; width: 150px; padding: 14px 8px; background: var(--chrome-bg); border-right: 1px solid var(--chrome-border); }
-.settings-nav button { text-align: left; border: 0; background: transparent; color: var(--tab-text); padding: 7px 10px; border-radius: 6px; font: inherit; cursor: pointer; }
-.settings-nav button:hover { background: color-mix(in srgb, var(--tab-text) 14%, transparent); }
-.settings-nav button.active { background: var(--accent); color: #fff; }
-.settings-content { flex: 1; overflow: auto; padding: 16px 22px 22px; }
-.settings-content h2 { margin: 0 0 10px; font-size: 16px; }
-.setting-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 12px 0; border-bottom: 1px solid var(--chrome-border); cursor: default; }
-.setting-text { min-width: 0; }
-.setting-title { font-weight: 600; }
-.setting-description { margin-top: 3px; font-size: 12px; color: var(--muted); line-height: 1.45; }
-.setting-select, .setting-input { flex: 0 0 auto; min-width: 150px; padding: 5px 8px; border: 1px solid var(--chrome-border); border-radius: 6px; background: var(--chrome-bg); color: var(--overlay-text); font: inherit; }
-.setting-input { min-width: 240px; }
-.setting-button { flex: 0 0 auto; border: 1px solid var(--chrome-border); background: var(--chrome-bg); color: var(--overlay-text); border-radius: 6px; padding: 5px 12px; font: inherit; cursor: pointer; }
-.setting-button.danger { color: #e5484d; border-color: color-mix(in srgb, #e5484d 50%, var(--chrome-border)); }
-.setting-about { color: var(--muted); }
-.switch { appearance: none; -webkit-appearance: none; flex: 0 0 auto; width: 38px; height: 22px; border-radius: 11px; background: var(--chrome-border); position: relative; cursor: pointer; transition: background 0.15s; margin: 0; }
-.switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; transition: transform 0.15s; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.3); }
-.switch:checked { background: var(--accent); }
-.switch:checked::after { transform: translateX(16px); }
 .setting-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 .default-app-done { color: #2ea66f; font-weight: 600; white-space: nowrap; }
 .default-app-control { flex: 0 0 auto; }
+
+/* 설정 창 - JetBrains 설정 창 배치 */
+.jb-settings { display: grid; grid-template-columns: 210px 1fr; grid-template-rows: 1fr auto; width: min(860px, 94vw); height: min(600px, 84vh); padding: 0; overflow: hidden; }
+.jb-side { grid-row: 1; display: flex; flex-direction: column; min-height: 0; background: var(--chrome-bg); border-right: 1px solid var(--chrome-border); }
+.jb-search { margin: 10px; padding: 5px 9px; border: 1px solid var(--chrome-border); border-radius: 5px; background: var(--overlay-bg); color: var(--overlay-text); font: inherit; outline: none; }
+.jb-search:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 30%, transparent); }
+.jb-tree { flex: 1; overflow: auto; padding: 0 6px 10px; }
+.jb-tree-item { display: flex; align-items: center; width: 100%; text-align: left; border: 0; background: transparent; color: var(--tab-active-text); padding: 5px 10px; border-radius: 4px; font: inherit; cursor: default; }
+.jb-tree-item:hover { background: color-mix(in srgb, var(--tab-text) 12%, transparent); }
+.jb-tree-item.active { background: color-mix(in srgb, var(--accent) 32%, transparent); }
+.jb-tree-item.dim { color: var(--muted); opacity: 0.6; }
+.jb-tree-item.modified { color: var(--accent); }
+.jb-count { margin-left: auto; font-size: 11px; color: var(--muted); }
+.jb-main { grid-row: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.jb-crumb { padding: 12px 20px 8px; font-weight: 600; font-size: 14px; border-bottom: 1px solid var(--chrome-border); }
+.jb-body { flex: 1; overflow: auto; padding: 8px 20px 20px; }
+.jb-group { margin-top: 14px; }
+.jb-group-title { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-weight: 600; color: var(--tab-text); }
+.jb-group-title::after { content: ""; flex: 1; height: 1px; background: var(--chrome-border); }
+.jb-row { display: grid; grid-template-columns: auto 1fr; align-items: center; column-gap: 10px; padding: 4px 0 4px 14px; }
+.jb-row .jb-help { grid-column: 1 / -1; }
+.jb-row-checkbox .jb-help { padding-left: 24px; }
+.jb-row-select .jb-label, .jb-row-text .jb-label, .jb-row-custom .jb-label { min-width: 110px; white-space: nowrap; }
+.jb-row-select > select, .jb-row-text > input { justify-self: start; }
+.jb-row-custom > :not(.jb-label):not(.jb-help) { justify-self: start; }
+.jb-row.modified .jb-label { color: var(--accent); }
+.jb-check { display: flex; align-items: center; gap: 8px; grid-column: 1 / -1; cursor: default; }
+.jb-check input { width: 15px; height: 15px; margin: 0; accent-color: var(--accent); }
+.jb-help { margin-top: 2px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+.jb-select, .jb-text { min-width: 170px; padding: 4px 8px; border: 1px solid var(--chrome-border); border-radius: 5px; background: var(--chrome-bg); color: var(--overlay-text); font: inherit; outline: none; }
+.jb-text { min-width: 300px; }
+.jb-select:focus, .jb-text:focus { border-color: var(--accent); }
+.jb-button { border: 1px solid var(--chrome-border); background: var(--chrome-bg); color: var(--overlay-text); border-radius: 5px; padding: 4px 14px; font: inherit; cursor: pointer; }
+.jb-button:hover:not(:disabled) { border-color: var(--accent); }
+.jb-button:disabled { opacity: 0.45; cursor: default; }
+.jb-button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.jb-button.danger { color: #e5484d; }
+.jb-button.link { border: 0; background: transparent; color: var(--accent); padding-left: 0; }
+.jb-default-app { display: flex; flex-direction: column; gap: 4px; }
+.jb-ok { color: #2ea66f; font-weight: 600; }
+.jb-empty { margin-top: 40px; text-align: center; color: var(--muted); }
+.jb-settings mark { background: #ffe066; color: #111; border-radius: 2px; }
+.jb-footer { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--chrome-border); background: var(--chrome-bg); }

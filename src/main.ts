@@ -59,6 +59,8 @@ interface Tab {
   doc: HTMLDivElement;
   source: string | null;
   scrollTop: number;
+  /** 미리보기 탭(IntelliJ 방식) - 칸마다 하나, 다른 파일을 미리보면 이 탭을 바꿔 끼운다. Enter·더블클릭으로 고정 */
+  preview: boolean;
 }
 
 interface Pane {
@@ -85,6 +87,9 @@ interface OpenOptions {
   heading?: string;
   activate?: boolean;
   scrollTop?: number;
+  preview?: boolean;
+  /** false 면 탭을 열어도 키보드 포커스를 옮기지 않는다(트리에서 방향키로 훑어볼 때) */
+  focus?: boolean;
 }
 
 interface SessionPane {
@@ -120,7 +125,7 @@ const MIN_PANE_SIZE = 160;
 const ZOOM_STEPS = [0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.2, 1.33, 1.5, 1.75, 2];
 const DEFAULT_ZOOM_INDEX = ZOOM_STEPS.indexOf(1);
 const THEME_ORDER: ThemeMode[] = ["auto", "light", "dark"];
-const THEME_LABELS: Record<ThemeMode, string> = { auto: "시스템 설정 따르기", light: "라이트", dark: "다크" };
+const THEME_LABELS: Record<ThemeMode, string> = { auto: "시스템", light: "라이트", dark: "다크" };
 const OPEN_FILTER_EXTENSIONS = ["md", "markdown", "mdown", "mkd", "mdx", "txt"];
 const STORAGE = { session: "mdfolio.session", theme: "mdfolio.theme", zoom: "mdfolio.zoom" };
 const currentWindow = getCurrentWebviewWindow();
@@ -153,8 +158,10 @@ let settings: Settings = loadSettings();
 const titlebarTitle = document.getElementById("titlebar-title") as HTMLDivElement;
 const sidebar = new Sidebar(document.getElementById("sidebar") as HTMLElement, document.getElementById("sidebar-resizer") as HTMLElement, {
   openFile: (path, inOtherPane) => void openFile(path, { pane: inOtherPane ? otherPane() : activePane() }),
-  activePath: () => activeTab()?.path,
+  previewFile: (path) => void openFile(path, { preview: true, focus: false }),
+  activePath: () => (state.panes.length ? activeTab()?.path : undefined),
   chooseFolder: () => void showFolderDialog(),
+  reload: () => reloadActive(),
   notify: showToast,
   treeOptions: () => ({ showHidden: settings.showHidden, ignored: ignoredFolderList(settings) }),
   hideMarkdownExtension: () => settings.hideMdExtension,
@@ -327,7 +334,7 @@ function handleDocumentClick(tab: Tab, event: MouseEvent): void {
     }
     void invoke<string | null>("resolve_wikilink", { from: tab.path, target: wikilink }).then((found) => {
       if (found) void openFile(found, { pane, heading });
-      else showToast(`「${wikilink}」 문서를 찾지 못했습니다`);
+      else showToast(`문서 없음: ${wikilink}`);
     });
     return;
   }
@@ -344,7 +351,7 @@ function handleDocumentClick(tab: Tab, event: MouseEvent): void {
   const [pathPart, hash] = href.split("#");
   const target = resolvePath(dirname(tab.path), safeDecode(pathPart));
   if (isMarkdownPath(target)) void openFile(target, { pane, heading: hash ? safeDecode(hash) : undefined });
-  else void openPath(target).catch((error) => showToast(`열 수 없습니다: ${error}`));
+  else void openPath(target).catch((error) => showToast(`열 수 없음: ${error}`));
 }
 
 /* ---------- 탭 ---------- */
@@ -359,7 +366,7 @@ function createTab(path: string): Tab {
   const doc = document.createElement("div");
   doc.className = "doc";
   root.append(doc);
-  const tab: Tab = { id: nextId++, path, host, root, doc, source: null, scrollTop: 0 };
+  const tab: Tab = { id: nextId++, path, host, root, doc, source: null, scrollTop: 0, preview: false };
   doc.addEventListener("click", (event) => handleDocumentClick(tab, event));
   host.addEventListener(
     "scroll",
@@ -378,22 +385,36 @@ function findOpenTab(path: string): Tab | undefined {
   return activePane().tabs.find((tab) => tab.path === path) ?? allTabs().find((tab) => tab.path === path);
 }
 
+function makePermanent(pane: Pane, tab: Tab): void {
+  if (!tab.preview) return;
+  tab.preview = false;
+  renderTabbar(pane);
+  scheduleSave();
+}
+
 async function openFile(path: string, options: OpenOptions = {}): Promise<Tab> {
+  const focus = options.focus !== false;
   const existing = options.pane ? options.pane.tabs.find((tab) => tab.path === path) : findOpenTab(path);
   if (existing) {
     const pane = paneOfTab(existing)!;
-    if (options.activate !== false) activateTab(pane, existing);
+    if (!options.preview) makePermanent(pane, existing);
+    if (options.activate !== false) activateTab(pane, existing, focus);
     if (options.heading) scrollToHeading(existing, options.heading);
     return existing;
   }
   const pane = options.pane ?? activePane();
+  const replaced = options.preview ? pane.tabs.find((candidate) => candidate.preview) : undefined;
   const tab = createTab(path);
+  tab.preview = Boolean(options.preview);
   tab.scrollTop = options.scrollTop ?? 0;
   const activeIndex = pane.tabs.findIndex((candidate) => candidate.id === pane.activeTabId);
-  pane.tabs.splice(activeIndex >= 0 ? activeIndex + 1 : pane.tabs.length, 0, tab);
+  const index = replaced ? pane.tabs.indexOf(replaced) : activeIndex >= 0 ? activeIndex + 1 : pane.tabs.length;
+  pane.tabs.splice(index, 0, tab);
   pane.content.append(tab.host);
-  if (options.activate !== false) activateTab(pane, tab);
+  if (options.activate !== false) activateTab(pane, tab, focus);
   else renderTabbar(pane);
+  // 새 미리보기를 먼저 띄운 뒤 예전 미리보기를 닫아야 닫힌 자리의 옆 탭이 잠깐 활성화되지 않는다
+  if (replaced) closeTab(pane, replaced, false);
   await loadTab(tab, false);
   if (!tab.host.hidden) tab.host.scrollTop = tab.scrollTop;
   if (options.heading) scrollToHeading(tab, options.heading);
@@ -403,11 +424,11 @@ async function openFile(path: string, options: OpenOptions = {}): Promise<Tab> {
 
 async function openFiles(paths: string[], pane?: Pane): Promise<void> {
   const accepted = paths.filter((path) => isMarkdownPath(path) || /\.txt$/i.test(path));
-  if (accepted.length < paths.length) showToast("마크다운(.md) 파일만 열 수 있습니다");
+  if (accepted.length < paths.length) showToast("마크다운 파일만 열 수 있습니다");
   for (const path of accepted) await openFile(path, { pane });
 }
 
-function activateTab(pane: Pane, tab: Tab): void {
+function activateTab(pane: Pane, tab: Tab, focus = true): void {
   const previous = activeTabOf(pane);
   if (previous && previous !== tab) previous.host.hidden = true;
   pane.activeTabId = tab.id;
@@ -418,7 +439,7 @@ function activateTab(pane: Pane, tab: Tab): void {
   updateEmpty(pane);
   if (!pane.findbar.hidden) runFind(pane);
   else if (finder.isActiveOn(previous?.doc as HTMLElement)) finder.clear();
-  if (document.activeElement !== pane.findInput) tab.host.focus({ preventScroll: true });
+  if (focus && document.activeElement !== pane.findInput) tab.host.focus({ preventScroll: true });
   scrollTabIntoView(pane, tab);
   scheduleSave();
 }
@@ -468,7 +489,7 @@ async function openNewWindow(files: string[]): Promise<boolean> {
     await invoke("new_window", { request: { files, folder: sidebar.folder } });
     return true;
   } catch (error) {
-    showToast(`새 창을 열지 못했습니다: ${error}`);
+    showToast(`새 창 열기 실패: ${error}`);
     return false;
   }
 }
@@ -512,7 +533,8 @@ function scrollTabIntoView(pane: Pane, tab: Tab): void {
 function renderTabbar(pane: Pane): void {
   const elements = pane.tabs.map((tab) => {
     const element = document.createElement("div");
-    element.className = `tab${tab.id === pane.activeTabId ? " active" : ""}`;
+    element.className = `tab${tab.id === pane.activeTabId ? " active" : ""}${tab.preview ? " preview" : ""}`;
+    element.addEventListener("dblclick", () => makePermanent(pane, tab));
     element.dataset.tabId = String(tab.id);
     element.title = tab.path;
     const label = document.createElement("span");
@@ -558,10 +580,19 @@ function otherPane(): Pane {
 
 /* ---------- 분할 창(배치) ---------- */
 
+// 빈 칸 그림: .md 문서를 점선 상자로 끌어다 놓는 모습
+const DROP_ILLUSTRATION = `<svg class="drop-illustration" viewBox="0 0 120 104" width="120" height="104" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+  <rect x="10" y="62" width="100" height="38" rx="8" stroke-dasharray="5 5"/>
+  <path d="M44 6h24l12 12v34a4 4 0 0 1-4 4H44a4 4 0 0 1-4-4V10a4 4 0 0 1 4-4z"/>
+  <path d="M68 6v12h12"/>
+  <text x="60" y="41" text-anchor="middle" font-size="13" font-weight="700" fill="currentColor" stroke="none" font-family="-apple-system, sans-serif">MD</text>
+  <path d="M60 64v22M53 79l7 7 7-7"/>
+</svg>`;
+
 type PaneSide = "before" | "after";
 
 const GRID_GAP_PX = 4;
-const LAYOUT_LOCKED_MESSAGE = "배치가 잠겨 있습니다 (배치 버튼에서 잠금 해제)";
+const LAYOUT_LOCKED_MESSAGE = "배치 잠김";
 const gutterLayer = document.createElement("div");
 gutterLayer.className = "gutter-layer";
 const cellLayer = document.createElement("div");
@@ -602,25 +633,24 @@ function createPane(reference?: Pane, side: PaneSide = "after"): Pane {
   findbar.className = "findbar";
   findbar.hidden = true;
   const findInput = document.createElement("input");
-  findInput.placeholder = "문서에서 찾기";
+  findInput.placeholder = "찾기";
   const findCount = document.createElement("span");
   findCount.className = "count";
   const previousButton = document.createElement("button");
   previousButton.textContent = "↑";
-  previousButton.dataset.tip = `이전 찾기 (${formatKeys("Mod+Shift+G")})`;
+  previousButton.dataset.tip = `이전 (${formatKeys("Mod+Shift+G")})`;
   const nextButton = document.createElement("button");
   nextButton.textContent = "↓";
-  nextButton.dataset.tip = `다음 찾기 (${formatKeys("Mod+G")})`;
+  nextButton.dataset.tip = `다음 (${formatKeys("Mod+G")})`;
   const closeButton = document.createElement("button");
   closeButton.textContent = "닫기";
-  closeButton.dataset.tip = "찾기 닫기 (Esc)";
+  closeButton.dataset.tip = "닫기 (Esc)";
   findbar.append(findInput, findCount, previousButton, nextButton, closeButton);
   const content = document.createElement("div");
   content.className = "content";
   const empty = document.createElement("div");
   empty.className = "empty";
-  empty.innerHTML = `<h2>열린 문서가 없습니다</h2>
-    <p>.md 파일을 끌어다 놓거나 <kbd>${formatKeys("Mod+O")}</kbd> 로 여세요.<br>단축키 전체 목록은 <kbd>${formatKeys("Mod+/")}</kbd></p>`;
+  empty.innerHTML = `${DROP_ILLUSTRATION}<h2>열린 문서가 없습니다</h2>`;
   const openButton = document.createElement("button");
   openButton.textContent = "파일 열기";
   openButton.addEventListener("click", () => void showOpenDialog());
@@ -628,7 +658,7 @@ function createPane(reference?: Pane, side: PaneSide = "after"): Pane {
   content.append(empty);
   const spanHandle = document.createElement("div");
   spanHandle.className = "span-handle";
-  spanHandle.dataset.tip = "끌어서 이 칸의 크기(가로·세로 몇 칸) 정하기";
+  spanHandle.dataset.tip = "크기 조절";
   element.append(head, findbar, content, spanHandle);
 
   const pane: Pane = {
@@ -753,11 +783,9 @@ function renderEmptyCells(cells: CellPosition[]): void {
     element.dataset.column = String(cell.column);
     element.dataset.row = String(cell.row);
     const button = document.createElement("button");
-    button.textContent = "＋ 여기에 칸 만들기";
+    button.textContent = "＋ 새 칸";
     button.addEventListener("click", () => void addPaneAtCell(cell));
-    const hint = document.createElement("span");
-    hint.textContent = "탭을 끌어다 놓아도 됩니다";
-    element.append(button, hint);
+    element.append(button);
     return element;
   });
   cellLayer.replaceChildren(...elements, ...(placeholder ? [placeholder] : []));
@@ -843,7 +871,7 @@ function insertPaneNextTo(reference: Pane, side: PaneSide, axis: "horizontal" | 
     return null;
   }
   if (state.panes.length >= MAX_PANES) {
-    showToast(`칸은 ${MAX_PANES}개까지 만들 수 있습니다`);
+    showToast(`최대 ${MAX_PANES}칸`);
     return null;
   }
   const plan = planInsert(reference, side, axis);
@@ -901,7 +929,7 @@ function renderGutters(): void {
       const gutter = document.createElement("div");
       gutter.className = `gutter ${axis === "columns" ? "vertical" : "horizontal"}`;
       gutter.style[axis === "columns" ? "left" : "top"] = `${offset + GRID_GAP_PX / 2}px`;
-      gutter.dataset.tip = "끌어서 크기 조절 · 두 번 누르면 같은 크기로";
+      gutter.dataset.tip = "크기 조절";
       gutter.addEventListener("dblclick", () => {
         layout.tracks[mode] = defaultTracks(mode);
         applyGrid();
@@ -1016,12 +1044,12 @@ function renderPaneActions(pane: Pane): void {
     const grip = document.createElement("button");
     grip.className = "pane-grip";
     grip.innerHTML = GRIP_ICON;
-    grip.dataset.tip = "끌어서 칸 순서 바꾸기 - 다른 칸 위로 끌면 자리를 바꾸고, 빈자리에 놓으면 그 자리에 고정";
-    grip.setAttribute("aria-label", "칸 순서 바꾸기");
+    grip.dataset.tip = "칸 이동";
+    grip.setAttribute("aria-label", "칸 이동");
     grip.addEventListener("pointerdown", (event) => startPaneDrag(event, pane));
     buttons.push(grip);
   }
-  if (movable) buttons.push(paneActionButton(pane, "✕", "이 칸 닫기 (탭은 옆 칸으로 합쳐짐)", () => removePane(pane)));
+  if (movable) buttons.push(paneActionButton(pane, "✕", "칸 닫기", () => removePane(pane)));
   pane.actions.replaceChildren(...buttons);
 }
 
@@ -1068,15 +1096,15 @@ function renderLayoutPicker(): void {
     const label = document.createElement("span");
     label.textContent =
       layout.customColumns === null ? `열 수 자동(${autoColumns(state.panes.length)})` : `열 수 ${layout.customColumns}`;
-    const minus = popoverButton("−", "열 하나 줄이기", () => changeCustomColumns(-1));
-    const plus = popoverButton("+", "열 하나 늘리기", () => changeCustomColumns(1));
-    const auto = popoverButton("자동", "칸 수에 맞춰 열 수를 자동으로(√칸 수)", () => {
+    const minus = popoverButton("−", "열 줄이기", () => changeCustomColumns(-1));
+    const plus = popoverButton("+", "열 늘리기", () => changeCustomColumns(1));
+    const auto = popoverButton("자동", "열 수 자동", () => {
       layout.customColumns = null;
       layoutPanes();
       scheduleSave();
     });
-    const add = popoverButton("칸 추가", `빈 칸 하나 더 (최대 ${MAX_PANES}칸)`, () => addPane(state.panes[state.panes.length - 1], "after"));
-    const reset = popoverButton("크기 초기화", "모든 칸을 1×1 로, 고정 자리도 풀기", () => {
+    const add = popoverButton("칸 추가", `최대 ${MAX_PANES}칸`, () => addPane(state.panes[state.panes.length - 1], "after"));
+    const reset = popoverButton("크기 초기화", "모든 칸 1×1", () => {
       layout.spans = layout.spans.map(() => ({ columns: 1, rows: 1 }));
       layoutPanes();
       scheduleSave();
@@ -1084,12 +1112,9 @@ function renderLayoutPicker(): void {
     for (const button of [minus, plus, auto, add, reset]) button.disabled = layout.locked;
     auto.disabled ||= layout.customColumns === null;
     custom.append(label, minus, plus, auto, add, reset);
-    const hint = document.createElement("p");
-    hint.className = "popover-hint";
-    hint.textContent = "칸 오른쪽 아래 모서리를 끌면 크기, 칸 위 ⠿ 를 끌면 순서가 바뀝니다. 탭을 칸 가장자리로 끌면 그 옆에 새 칸";
-    children.push(custom, hint);
+    children.push(custom);
   }
-  const lock = popoverButton(layout.locked ? "🔒 배치 잠금 해제" : "🔓 배치 잠그기", "잠그면 칸 수·크기·경계선을 바꿀 수 없습니다", toggleLayoutLock);
+  const lock = popoverButton(layout.locked ? "잠금 해제" : "배치 잠금", layout.locked ? "배치 잠김" : "칸 수·크기·경계선 고정", toggleLayoutLock);
   lock.className = "lock-button";
   children.push(lock);
   layoutPopover.replaceChildren(...children);
@@ -1121,7 +1146,7 @@ function toggleLayoutLock(): void {
   state.layout.locked = !state.layout.locked;
   layoutPanes();
   scheduleSave();
-  showToast(state.layout.locked ? "배치를 잠갔습니다" : "배치 잠금을 풀었습니다");
+  showToast(state.layout.locked ? "배치 잠금" : "배치 잠금 해제");
 }
 
 function changeCustomColumns(delta: number): void {
@@ -1199,7 +1224,7 @@ function addPane(reference: Pane, side: PaneSide): Pane | null {
     return null;
   }
   if (state.panes.length >= MAX_PANES) {
-    showToast(`칸은 ${MAX_PANES}개까지 만들 수 있습니다`);
+    showToast(`최대 ${MAX_PANES}칸`);
     return null;
   }
   const pane = createPane(reference, side);
@@ -1249,7 +1274,6 @@ function mergePanes(): void {
   setActivePane(target);
   layoutPanes();
   scheduleSave();
-  showToast("칸을 하나로 합쳤습니다");
 }
 
 function toggleOrientation(): void {
@@ -1259,7 +1283,7 @@ function toggleOrientation(): void {
     return;
   }
   if (layout.mode !== "columns2" && layout.mode !== "rows2") {
-    showToast("좌우·상하 전환은 2칸 배치에서만 됩니다");
+    showToast("2칸 배치에서만 가능");
     return;
   }
   layout.mode = layout.mode === "columns2" ? "rows2" : "columns2";
@@ -1405,7 +1429,7 @@ function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
   let changedAt = 0;
   const placeholder = document.createElement("div");
   placeholder.className = "pane-placeholder";
-  placeholder.textContent = "여기에 새 칸";
+  placeholder.textContent = "새 칸";
 
   const showPreview = (next: DropTarget | null) => {
     let columns: number | null = state.layout.mode === "custom" ? state.layout.customColumns : null;
@@ -1639,13 +1663,13 @@ function showOutline(): void {
   if (!tab) return;
   const headings = Array.from(tab.doc.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"));
   if (!headings.length) {
-    showToast("이 문서에는 제목이 없습니다");
+    showToast("제목 없음");
     return;
   }
   const panel = document.createElement("div");
   panel.className = "overlay-panel";
   const input = document.createElement("input");
-  input.placeholder = "제목 검색 (↑↓ 이동, Enter 열기)";
+  input.placeholder = "제목 검색";
   const list = document.createElement("div");
   panel.append(input, list);
   let visible: HTMLElement[] = headings;
@@ -1723,13 +1747,13 @@ function showQuickOpen(): void {
     ? sidebar.files()
     : allTabs().map((tab) => ({ path: tab.path, name: basename(tab.path), relative: tab.path }));
   if (!candidates.length) {
-    showToast(`먼저 폴더를 여세요 (${formatKeys("Mod+Alt+O")})`);
+    showToast("열린 폴더 없음");
     return;
   }
   const panel = document.createElement("div");
   panel.className = "overlay-panel";
   const input = document.createElement("input");
-  input.placeholder = sidebar.folder ? "파일 이름 일부를 입력 (↑↓ 이동, Enter 열기)" : "열린 탭에서 찾기";
+  input.placeholder = sidebar.folder ? "파일 검색" : "탭 검색";
   const list = document.createElement("div");
   panel.append(input, list);
   let matches = candidates.slice(0, MAX_QUICK_OPEN_RESULTS);
@@ -1796,13 +1820,15 @@ function copyActivePath(): void {
   if (!tab) return;
   void navigator.clipboard
     .writeText(tab.path)
-    .then(() => showToast("파일 경로를 복사했습니다"))
-    .catch(() => showToast("경로를 복사하지 못했습니다"));
+    .then(() => showToast("경로 복사됨"))
+    .catch(() => showToast("복사 실패"));
 }
 
+// ⌘R·사이드바 새로 고침 버튼 - 현재 문서와 폴더 트리를 함께 다시 읽는다
 function reloadActive(): void {
   const tab = activeTab();
-  if (tab) void loadTab(tab, true).then(() => showToast("다시 읽었습니다"));
+  if (tab) void loadTab(tab, true);
+  void sidebar.refresh();
 }
 
 function scheduleReload(path: string): void {
@@ -1829,10 +1855,14 @@ function saveSession(): void {
   const session: Session = {
     layout: state.layout,
     activePane: state.panes.indexOf(activePane()),
-    panes: state.panes.map((pane) => ({
-      tabs: pane.tabs.map((tab) => ({ path: tab.path, scrollTop: tab.scrollTop })),
-      active: pane.tabs.findIndex((tab) => tab.id === pane.activeTabId),
-    })),
+    // 미리보기 탭은 복원하지 않는다
+    panes: state.panes.map((pane) => {
+      const kept = pane.tabs.filter((tab) => !tab.preview);
+      return {
+        tabs: kept.map((tab) => ({ path: tab.path, scrollTop: tab.scrollTop })),
+        active: kept.findIndex((tab) => tab.id === pane.activeTabId),
+      };
+    }),
   };
   localStorage.setItem(SESSION_KEY, JSON.stringify(session));
 }
@@ -1880,6 +1910,7 @@ const MENU_ACTIONS: Record<string, () => void> = {
   "close-folder": () => sidebar.close(),
   "toggle-sidebar": () => sidebar.toggle(),
   "reveal-in-sidebar": () => sidebar.reveal(activeTab()?.path),
+  "focus-tree": () => sidebar.focusTree(activeTab()?.path),
   "reopen-closed": reopenClosedTab,
   "close-tab": closeActiveTab,
   reveal: revealActive,
@@ -1928,6 +1959,7 @@ const KEY_BINDINGS: KeyBinding[] = [
   { code: "KeyP", action: "quick-open" },
   { code: "KeyB", action: "toggle-sidebar" },
   { code: "KeyE", shift: true, action: "reveal-in-sidebar" },
+  { code: "F1", action: "focus-tree" },
   { code: "KeyT", shift: true, action: "reopen-closed" },
   { code: "KeyW", action: "close-tab" },
   { code: "KeyR", shift: true, action: "reveal" },
@@ -2016,9 +2048,9 @@ const TITLEBAR_ICONS = {
 function renderTitlebarActions(): void {
   const actions = document.getElementById("titlebar-actions") as HTMLDivElement;
   const items: [string, string, string, () => void][] = [
-    ["titlebar-sidebar", TITLEBAR_ICONS.sidebar, `사이드바 보기/숨기기 (${formatKeys("Mod+B")})`, () => sidebar.toggle()],
+    ["titlebar-sidebar", TITLEBAR_ICONS.sidebar, `사이드바 (${formatKeys("Mod+B")})`, () => sidebar.toggle()],
     ["titlebar-quick-open", TITLEBAR_ICONS.quickOpen, `빠른 열기 (${formatKeys("Mod+P")})`, showQuickOpen],
-    ["titlebar-layout", TITLEBAR_ICONS.layout, `배치 고르기·사용자 지정·잠금 (${formatKeys("Mod+Alt+L")})`, () => toggleLayoutPicker()],
+    ["titlebar-layout", TITLEBAR_ICONS.layout, `배치 (${formatKeys("Mod+Alt+L")})`, () => toggleLayoutPicker()],
     ["titlebar-new-window", TITLEBAR_ICONS.newWindow, `새 창 (${formatKeys("Mod+N")})`, () => void openNewWindow([])],
     ["titlebar-settings", TITLEBAR_ICONS.settings, `설정 (${formatKeys("Mod+,")})`, () => showSettings()],
   ];
@@ -2135,26 +2167,26 @@ function defaultAppControl(): HTMLElement {
   const render = (current: DefaultAppStatus) => {
     action.replaceChildren();
     if (!current.supported) {
-      status.textContent = "이 OS 에서는 시스템 설정의 기본 앱 화면에서 .md 파일을 MDFolio 로 지정해 주세요";
+      status.textContent = "시스템 설정에서 지정";
       return;
     }
     status.textContent = current.extensions.map((item) => `.${item.extension}: ${item.isDefault ? APP_NAME : handlerLabel(item.handler)}`).join("  ·  ");
     if (current.isDefault) {
       const done = document.createElement("span");
       done.className = "jb-ok";
-      done.textContent = `✓ ${APP_NAME} 가 .md 기본 앱입니다`;
+      done.textContent = "✓ 기본 앱";
       action.append(done);
       return;
     }
     const button = document.createElement("button");
     button.className = "jb-button";
-    button.textContent = `${APP_NAME} 를 기본 앱으로 지정`;
+    button.textContent = "기본 앱으로 지정";
     button.addEventListener("click", () => {
       button.disabled = true;
       void invoke<DefaultAppStatus>("make_default_app")
         .then((next) => {
           render(next);
-          showToast(next.isDefault ? `.md 파일을 이제 ${APP_NAME} 로 엽니다` : "일부 확장자를 바꾸지 못했습니다");
+          showToast(next.isDefault ? "기본 앱으로 지정됨" : "일부 확장자 지정 실패");
         })
         .catch((error) => {
           button.disabled = false;
@@ -2165,7 +2197,7 @@ function defaultAppControl(): HTMLElement {
   };
   void invoke<DefaultAppStatus>("default_app_status")
     .then(render)
-    .catch((error) => (status.textContent = `확인하지 못했습니다: ${error}`));
+    .catch((error) => (status.textContent = `확인 실패: ${error}`));
   return box;
 }
 
@@ -2188,11 +2220,11 @@ function openLicenses(): void {
   closeOverlay();
   void resolveResource("THIRD_PARTY_LICENSES.md")
     .then((path) => openFile(path))
-    .catch((error) => showToast(`라이선스 고지문을 열지 못했습니다: ${error}`));
+    .catch((error) => showToast(`열 수 없음: ${error}`));
 }
 
 async function resetAppData(): Promise<void> {
-  const confirmed = await ask("설정, 열린 탭·배치, 최근 폴더를 모두 지웁니다. 파일은 지우지 않습니다.", {
+  const confirmed = await ask("설정·세션·최근 폴더를 지웁니다. 파일은 그대로입니다.", {
     title: "앱 데이터 초기화",
     kind: "warning",
     okLabel: "초기화",
@@ -2210,14 +2242,14 @@ function settingsPages(): PageSpec[] {
       id: "general",
       title: "일반",
       groups: [
-        { title: "기본 앱", fields: [{ kind: "custom", label: ".md 파일 기본 앱", render: defaultAppControl }] },
+        { title: "기본 앱", fields: [{ kind: "custom", label: ".md 파일", render: defaultAppControl }] },
         {
           title: "시작",
-          fields: [{ kind: "checkbox", key: "restoreSession", label: "시작할 때 지난 탭·배치 복원", help: "앱을 다시 켜면 첫 창에 열어 두었던 탭과 칸 배치를 되살립니다" }],
+          fields: [{ kind: "checkbox", key: "restoreSession", label: "시작 시 이전 세션 복원" }],
         },
         {
           title: "파일",
-          fields: [{ kind: "checkbox", key: "autoReload", label: "파일이 바뀌면 자동으로 다시 읽기", help: "다른 편집기에서 저장하면 스크롤 위치를 지킨 채 다시 그립니다" }],
+          fields: [{ kind: "checkbox", key: "autoReload", label: "파일 변경 시 자동 새로 고침" }],
         },
       ],
     },
@@ -2236,7 +2268,6 @@ function settingsPages(): PageSpec[] {
               kind: "select",
               key: "zoomIndex",
               label: "글자 크기",
-              help: `${formatKeys("Mod+= / Mod+- / Mod+0")} 으로도 바꿀 수 있습니다`,
               options: ZOOM_STEPS.map((zoom, index) => [String(index), `${Math.round(zoom * 100)}%`]),
             },
             { kind: "select", key: "docFont", label: "본문 글꼴", options: Object.entries(DOC_FONTS).map(([key, font]) => [key, font.label]) },
@@ -2250,13 +2281,13 @@ function settingsPages(): PageSpec[] {
       groups: [
         {
           title: "본문",
-          fields: [{ kind: "select", key: "docWidth", label: "본문 폭", help: "문서 본문의 최대 너비", options: Object.entries(DOC_WIDTHS).map(([key, width]) => [key, width.label]) }],
+          fields: [{ kind: "select", key: "docWidth", label: "본문 폭", options: Object.entries(DOC_WIDTHS).map(([key, width]) => [key, width.label]) }],
         },
         {
           title: "코드·다이어그램",
           fields: [
-            { kind: "checkbox", key: "codeWrap", label: "코드 블록 줄바꿈", help: "긴 코드 줄을 가로 스크롤 대신 다음 줄로 넘깁니다" },
-            { kind: "checkbox", key: "mermaid", label: "Mermaid 다이어그램 그리기", help: "끄면 다이어그램 대신 원문 코드를 보여 줍니다" },
+            { kind: "checkbox", key: "codeWrap", label: "코드 블록 줄바꿈" },
+            { kind: "checkbox", key: "mermaid", label: "Mermaid 렌더링" },
           ],
         },
       ],
@@ -2268,9 +2299,9 @@ function settingsPages(): PageSpec[] {
         {
           title: "폴더 트리",
           fields: [
-            { kind: "checkbox", key: "showHidden", label: "숨김 폴더·파일 보이기", help: "점(.)으로 시작하는 폴더·파일(.obsidian 등)도 트리에 보입니다" },
-            { kind: "text", key: "ignoredFolders", label: "뺄 폴더", help: "쉼표로 구분, 이름이 정확히 같은 폴더를 트리에서 뺍니다", placeholder: "node_modules, dist" },
-            { kind: "checkbox", key: "hideMdExtension", label: ".md 확장자 숨기기", help: "트리에 파일 이름만 보입니다" },
+            { kind: "checkbox", key: "showHidden", label: "숨김 파일 표시" },
+            { kind: "text", key: "ignoredFolders", label: "제외 폴더", help: "쉼표로 구분", placeholder: "node_modules, dist" },
+            { kind: "checkbox", key: "hideMdExtension", label: ".md 확장자 숨김" },
           ],
         },
       ],
@@ -2283,8 +2314,8 @@ function settingsPages(): PageSpec[] {
         {
           title: "도움말",
           fields: [
-            { kind: "custom", label: "단축키", help: `${formatKeys("Mod+/")} 로도 볼 수 있습니다`, render: () => actionButton("단축키 보기", showShortcuts) },
-            { kind: "custom", label: "오픈소스 라이선스", help: "앱에 포함된 라이브러리의 저작권·라이선스 고지를 탭으로 엽니다", render: () => actionButton("열기", openLicenses) },
+            { kind: "custom", label: "단축키", render: () => actionButton("보기", showShortcuts) },
+            { kind: "custom", label: "오픈소스 라이선스", render: () => actionButton("보기", openLicenses) },
           ],
         },
         {
@@ -2293,7 +2324,6 @@ function settingsPages(): PageSpec[] {
             {
               kind: "custom",
               label: "앱 데이터 초기화",
-              help: "설정·세션(열린 탭·배치)·최근 폴더를 모두 지우고 처음 상태로 다시 엽니다. 파일은 건드리지 않습니다",
               render: () => actionButton("초기화…", () => void resetAppData(), true),
             },
           ],
@@ -2489,7 +2519,7 @@ function showSettings(pageId = "general"): void {
     if (!sections.length) {
       const empty = document.createElement("div");
       empty.className = "jb-empty";
-      empty.textContent = `"${search.value}" 와 맞는 설정이 없습니다`;
+      empty.textContent = "결과 없음";
       sections.push(empty);
     }
     body.replaceChildren(...sections);

@@ -113,7 +113,7 @@ body.platform-mac #titlebar { padding-left: 80px; }
 .sidebar-actions button:hover { background: color-mix(in srgb, var(--tab-text) 18%, transparent); color: var(--tab-active-text); }
 .sidebar-filter { margin: 8px; padding: 5px 8px; border: 1px solid var(--chrome-border); border-radius: 6px; background: var(--overlay-bg); color: var(--overlay-text); font: inherit; outline: none; }
 .sidebar-filter:focus { border-color: var(--accent); }
-.sidebar-filter[hidden] { display: none; }
+.sidebar-filter[hidden], .tree[hidden] { display: none; }
 .tree { flex: 1; overflow: auto; padding: 2px 0 20px; }
 .tree-row { display: flex; align-items: center; gap: 4px; height: 26px; padding-right: 10px; color: var(--tab-text); cursor: default; white-space: nowrap; border-radius: 5px; margin: 0 6px; }
 .tree-row:hover { background: color-mix(in srgb, var(--tab-text) 14%, transparent); color: var(--tab-active-text); }
@@ -157,7 +157,6 @@ body.layout-editing .doc-host { pointer-events: none; user-select: none; -webkit
 .custom-controls span { margin-right: 2px; }
 .custom-controls button, .lock-button { border: 1px solid var(--chrome-border); background: var(--chrome-bg); color: var(--overlay-text); border-radius: 6px; padding: 3px 9px; font: inherit; cursor: pointer; }
 .custom-controls button:disabled { opacity: 0.45; cursor: not-allowed; }
-.popover-hint { margin: 8px 2px 0; font-size: 11px; color: var(--muted); }
 .lock-button { display: block; width: 100%; margin-top: 10px; padding: 6px; }
 
 .cell-layer { display: contents; }
@@ -217,3 +216,12 @@ body.layout-editing .pane-actions .pane-grip { cursor: grabbing; }
 .jb-empty { margin-top: 40px; text-align: center; color: var(--muted); }
 .jb-settings mark { background: #ffe066; color: #111; border-radius: 2px; }
 .jb-footer { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-top: 1px solid var(--chrome-border); background: var(--chrome-bg); }
+.empty .drop-illustration { color: var(--muted); opacity: 0.7; margin-bottom: 4px; }
+.tree:focus { outline: none; }
+.tree:focus .tree-row.selected { background: color-mix(in srgb, var(--accent) 45%, transparent); color: #fff; box-shadow: none; }
+.tab.preview .label { font-style: italic; }
+.tree-icon { flex: 0 0 auto; }
+.tree-row .folder-icon { color: #8c9bb0; }
+:root[data-theme="light"] .tree-row .folder-icon { color: #7a8aa3; }
+.tree-row .md-icon { color: #f05252; }
+.tree:focus .tree-row.selected .folder-icon, .tree:focus .tree-row.selected .md-icon { color: #fff; }

@@ -16,8 +16,10 @@ export interface FolderFile {
 
 interface SidebarCallbacks {
   openFile: (path: string, inOtherPane: boolean) => void;
+  previewFile: (path: string) => void;
   activePath: () => string | undefined;
   chooseFolder: () => void;
+  reload: () => void;
   notify: (message: string) => void;
   treeOptions: () => { showHidden: boolean; ignored: string[] };
   hideMarkdownExtension: () => boolean;
@@ -38,8 +40,19 @@ const REFRESH_DEBOUNCE_MS = 300;
 const MAX_FILTER_RESULTS = 300;
 const INDENT_PX = 14;
 const MARKDOWN_SUFFIX = /\.(md|markdown|mdown|mkd|mdx)$/i;
+// 방향키를 꾹 누르고 있을 때 지나가는 파일마다 탭을 바꿔 끼우지 않게, 잠깐 멈춘 뒤에 미리보기를 띄운다
+const PREVIEW_DELAY_MS = 120;
 const OPEN_OTHER_FOLDER = "__open-other__";
 const ICON_ATTRIBUTES = 'viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"';
+const TREE_ICONS = {
+  folder:
+    '<svg class="tree-icon folder-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h3.6l1.4 1.5h6a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1z" fill="currentColor"/></svg>',
+  folderOpen:
+    '<svg class="tree-icon folder-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h3.6l1.4 1.5h5a1 1 0 0 1 1 1V7H4.3a1 1 0 0 0-.95.68L1.5 12.5z" fill="currentColor" opacity="0.75"/><path d="M3.4 7.7A1 1 0 0 1 4.35 7H14.6a.6.6 0 0 1 .57.79l-1.55 4.5a1 1 0 0 1-.95.71H1.9z" fill="currentColor"/></svg>',
+  markdown:
+    '<svg class="tree-icon md-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.5 1.5h6l3 3v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z" fill="currentColor"/><path d="M9.5 1.5v3h3" fill="none" stroke="#fff" stroke-opacity="0.6" stroke-width="1"/><text x="8" y="12.3" text-anchor="middle" font-size="5.2" font-weight="800" fill="#fff" font-family="-apple-system, Helvetica, sans-serif">MD</text></svg>',
+};
+
 const SIDEBAR_ICONS = {
   refresh: `<svg ${ICON_ATTRIBUTES}><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>`,
   collapseAll: `<svg ${ICON_ATTRIBUTES}><rect x="3.5" y="5.5" width="10" height="8" rx="1.2"/><path d="M1.5 11.5v-8a1 1 0 0 1 1-1h8"/><path d="M6.5 10.5l2-2 2 2"/></svg>`,
@@ -92,6 +105,9 @@ export class Sidebar {
   private expanded = new Set<string>();
   private filter = "";
   private refreshTimer: number | undefined;
+  private previewTimer: number | undefined;
+  /** 트리에서 키보드·클릭으로 고른 항목(파일·폴더 경로) */
+  private selected: string | null = null;
   private visible = readJson<boolean>(STORAGE.visible, true);
   private readonly folderSelect: HTMLSelectElement;
   private readonly filterInput: HTMLInputElement;
@@ -113,14 +129,14 @@ export class Sidebar {
     const actions = document.createElement("div");
     actions.className = "sidebar-actions";
     actions.append(
-      this.button(SIDEBAR_ICONS.refresh, "트리 새로 고침", () => void this.refresh()),
-      this.button(SIDEBAR_ICONS.collapseAll, "모든 폴더 접기", () => this.collapseAll()),
-      this.button(SIDEBAR_ICONS.openFolder, `다른 폴더 열기 (${formatKeys("Mod+Alt+O")})`, () => this.callbacks.chooseFolder()),
+      this.button(SIDEBAR_ICONS.refresh, `새로 고침 (${formatKeys("Mod+R")})`, () => this.callbacks.reload()),
+      this.button(SIDEBAR_ICONS.collapseAll, "모두 접기", () => this.collapseAll()),
+      this.button(SIDEBAR_ICONS.openFolder, `폴더 열기 (${formatKeys("Mod+Alt+O")})`, () => this.callbacks.chooseFolder()),
     );
     header.append(this.folderSelect, actions);
     this.filterInput = document.createElement("input");
     this.filterInput.className = "sidebar-filter";
-    this.filterInput.placeholder = "파일 이름으로 거르기";
+    this.filterInput.placeholder = "검색";
     this.filterInput.addEventListener("input", () => {
       this.filter = this.filterInput.value.trim();
       this.render();
@@ -132,17 +148,27 @@ export class Sidebar {
         this.render();
       } else if (event.key === "Enter" && !event.isComposing) {
         const first = this.treeElement.querySelector<HTMLElement>(".tree-row[data-kind='file']");
-        first?.click();
+        if (first) this.callbacks.openFile(first.dataset.path!, false);
+      } else if (event.key === "ArrowDown" && !event.isComposing) {
+        event.preventDefault();
+        const first = this.visibleRows()[0];
+        if (first) {
+          this.select(first, true);
+          this.treeElement.focus();
+        }
       }
     });
     this.treeElement = document.createElement("div");
     this.treeElement.className = "tree";
+    this.treeElement.tabIndex = 0;
+    this.treeElement.addEventListener("keydown", (event) => this.onTreeKey(event));
     this.emptyElement = document.createElement("div");
     this.emptyElement.className = "sidebar-empty";
     element.append(header, this.filterInput, this.treeElement, this.emptyElement);
     this.setWidth(readJson<number>(STORAGE.width, DEFAULT_WIDTH));
     this.attachResizer();
     this.applyVisibility();
+    this.render();
   }
 
   private button(icon: string, title: string, onClick: () => void): HTMLButtonElement {
@@ -213,7 +239,7 @@ export class Sidebar {
     try {
       tree = await invoke<TreeNode[]>("list_markdown_tree", { root: folder, options: this.callbacks.treeOptions() });
     } catch (error) {
-      this.callbacks.notify(`폴더를 열 수 없습니다: ${error}`);
+      this.callbacks.notify(`폴더를 열 수 없음: ${error}`);
       this.forgetFolder(folder);
       return false;
     }
@@ -228,7 +254,7 @@ export class Sidebar {
     void invoke("watch_folder", { root: folder }).catch(() => undefined);
     if (showSidebar) this.show();
     this.render();
-    if (!tree.length) this.callbacks.notify("이 폴더에는 마크다운 파일이 없습니다");
+    if (!tree.length) this.callbacks.notify("마크다운 파일 없음");
     return true;
   }
 
@@ -277,10 +303,10 @@ export class Sidebar {
     const separator = new Option("──────────", "__separator__");
     separator.disabled = true;
     options.push(separator, new Option("다른 폴더 열기…", OPEN_OTHER_FOLDER));
-    if (this.folder) options.push(new Option("이 폴더를 목록에서 지우기", FORGET_CURRENT_FOLDER));
+    if (this.folder) options.push(new Option("목록에서 제거", FORGET_CURRENT_FOLDER));
     this.folderSelect.replaceChildren(...options);
     this.folderSelect.value = this.folder ?? "";
-    this.folderSelect.dataset.tip = this.folder ? `${this.folder}\n(눌러서 최근 폴더로 바꾸기)` : "최근 폴더 고르기";
+    this.folderSelect.dataset.tip = this.folder ? this.folder : "최근 폴더";
   }
 
   close(): void {
@@ -302,7 +328,7 @@ export class Sidebar {
       this.tree = await invoke<TreeNode[]>("list_markdown_tree", { root: this.folder, options: this.callbacks.treeOptions() });
       this.render();
     } catch (error) {
-      this.callbacks.notify(`폴더를 다시 읽지 못했습니다: ${error}`);
+      this.callbacks.notify(`새로 고침 실패: ${error}`);
     }
   }
 
@@ -331,7 +357,7 @@ export class Sidebar {
 
   reveal(path: string | undefined): void {
     if (!path || !this.folder || !path.startsWith(this.folder)) {
-      this.callbacks.notify("현재 파일은 열린 폴더 밖에 있습니다");
+      this.callbacks.notify("폴더 밖 파일");
       return;
     }
     this.show();
@@ -349,6 +375,20 @@ export class Sidebar {
     this.treeElement.querySelector(".tree-row.active")?.scrollIntoView({ block: "center" });
   }
 
+  // ⌘F1 - 트리로 포커스를 옮기고 지금 보는 파일을 고른다(트리 밖 파일·문서 없음이면 첫 항목)
+  focusTree(path: string | undefined): void {
+    if (!this.folder) {
+      this.show();
+      return;
+    }
+    this.show();
+    if (path && path.startsWith(this.folder)) this.reveal(path);
+    const rows = this.visibleRows();
+    const target = rows.find((row) => row.dataset.path === path) ?? rows.find((row) => row.dataset.path === this.selected) ?? rows[0];
+    if (target) this.select(target, false);
+    this.treeElement.focus();
+  }
+
   highlight(): void {
     const active = this.callbacks.activePath();
     this.treeElement.querySelectorAll<HTMLElement>(".tree-row[data-kind='file']").forEach((row) => {
@@ -362,10 +402,11 @@ export class Sidebar {
     row.dataset.kind = "file";
     row.dataset.path = path;
     row.title = path;
-    row.style.paddingLeft = `${8 + depth * INDENT_PX + 14}px`;
+    row.style.paddingLeft = `${8 + depth * INDENT_PX + 16}px`;
     const label = document.createElement("span");
     label.className = "tree-label";
     label.textContent = this.callbacks.hideMarkdownExtension() ? name.replace(MARKDOWN_SUFFIX, "") : name;
+    row.insertAdjacentHTML("beforeend", TREE_ICONS.markdown);
     row.append(label);
     if (hint) {
       const hintElement = document.createElement("span");
@@ -374,9 +415,15 @@ export class Sidebar {
       row.append(hintElement);
     }
     row.addEventListener("click", (event) => {
-      const otherPane = IS_MAC ? event.metaKey : event.ctrlKey;
-      this.callbacks.openFile(path, otherPane);
+      if (IS_MAC ? event.metaKey : event.ctrlKey) {
+        this.callbacks.openFile(path, true);
+        return;
+      }
+      this.select(row, false);
+      this.treeElement.focus();
+      this.callbacks.previewFile(path);
     });
+    row.addEventListener("dblclick", () => this.callbacks.openFile(path, false));
     return row;
   }
 
@@ -385,6 +432,7 @@ export class Sidebar {
     const row = document.createElement("div");
     row.className = "tree-row folder";
     row.dataset.kind = "folder";
+    row.dataset.path = node.path;
     row.title = node.path;
     row.style.paddingLeft = `${8 + depth * INDENT_PX}px`;
     const caret = document.createElement("span");
@@ -393,14 +441,104 @@ export class Sidebar {
     const label = document.createElement("span");
     label.className = "tree-label";
     label.textContent = node.name;
-    row.append(caret, label);
+    row.append(caret);
+    row.insertAdjacentHTML("beforeend", isOpen ? TREE_ICONS.folderOpen : TREE_ICONS.folder);
+    row.append(label);
     row.addEventListener("click", () => {
-      if (isOpen) this.expanded.delete(node.path);
-      else this.expanded.add(node.path);
-      this.persistExpanded();
-      this.render();
+      this.selected = node.path;
+      this.toggleFolder(node.path);
+      this.treeElement.focus();
     });
     return row;
+  }
+
+  private toggleFolder(path: string, open?: boolean): void {
+    const isOpen = this.expanded.has(path);
+    if (open === isOpen) return;
+    if (isOpen) this.expanded.delete(path);
+    else this.expanded.add(path);
+    this.persistExpanded();
+    this.render();
+  }
+
+  private visibleRows(): HTMLElement[] {
+    return Array.from(this.treeElement.querySelectorAll<HTMLElement>(".tree-row"));
+  }
+
+  private selectedRow(): HTMLElement | undefined {
+    return this.visibleRows().find((row) => row.dataset.path === this.selected);
+  }
+
+  // 고른 항목 표시. 파일이면 잠깐 뒤 미리보기 탭에 띄운다(포커스는 트리에 둔 채)
+  private select(row: HTMLElement, preview: boolean): void {
+    this.selected = row.dataset.path ?? null;
+    this.visibleRows().forEach((candidate) => candidate.classList.toggle("selected", candidate === row));
+    row.scrollIntoView({ block: "nearest" });
+    window.clearTimeout(this.previewTimer);
+    if (preview && row.dataset.kind === "file") {
+      const path = row.dataset.path!;
+      this.previewTimer = window.setTimeout(() => this.callbacks.previewFile(path), PREVIEW_DELAY_MS);
+    }
+  }
+
+  // 트리에 포커스가 있을 때의 키보드 - IntelliJ 프로젝트 창과 같은 동작
+  private onTreeKey(event: KeyboardEvent): void {
+    const rows = this.visibleRows();
+    if (!rows.length) return;
+    const current = this.selectedRow();
+    const index = current ? rows.indexOf(current) : -1;
+    const move = (next: number) => this.select(rows[Math.max(0, Math.min(rows.length - 1, next))], true);
+    const handled = () => {
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    switch (event.key) {
+      case "ArrowDown":
+        handled();
+        move(index + 1);
+        return;
+      case "ArrowUp":
+        handled();
+        if (index <= 0 && !this.filterInput.hidden) this.filterInput.focus();
+        else move(index - 1);
+        return;
+      case "Home":
+        handled();
+        move(0);
+        return;
+      case "End":
+        handled();
+        move(rows.length - 1);
+        return;
+      case "ArrowRight":
+        if (!current || current.dataset.kind !== "folder") return;
+        handled();
+        if (!this.expanded.has(current.dataset.path!)) this.toggleFolder(current.dataset.path!, true);
+        else move(index + 1);
+        return;
+      case "ArrowLeft": {
+        if (!current) return;
+        handled();
+        if (current.dataset.kind === "folder" && this.expanded.has(current.dataset.path!)) {
+          this.toggleFolder(current.dataset.path!, false);
+          return;
+        }
+        const path = current.dataset.path!;
+        const parent = path.slice(0, Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")));
+        const parentRow = rows.find((row) => row.dataset.path === parent);
+        if (parentRow) this.select(parentRow, false);
+        return;
+      }
+      case "Enter":
+        if (!current || event.isComposing) return;
+        handled();
+        if (current.dataset.kind === "folder") this.toggleFolder(current.dataset.path!);
+        else {
+          window.clearTimeout(this.previewTimer);
+          this.callbacks.openFile(current.dataset.path!, IS_MAC ? event.metaKey : event.ctrlKey);
+        }
+        return;
+    }
   }
 
   private renderNodes(nodes: TreeNode[], depth: number, rows: HTMLElement[]): void {
@@ -431,8 +569,10 @@ export class Sidebar {
       this.renderNodes(this.tree, 0, rows);
     }
     this.treeElement.replaceChildren(...rows);
+    this.selectedRow()?.classList.add("selected");
     this.filterInput.hidden = !this.folder;
-    this.highlight();
+    this.treeElement.hidden = !this.folder;
+    if (this.folder) this.highlight();
     this.renderEmpty();
   }
 
@@ -441,12 +581,10 @@ export class Sidebar {
     if (this.folder) return;
     const recent = this.recentFolders();
     this.emptyElement.replaceChildren();
-    const message = document.createElement("p");
-    message.textContent = "폴더를 열면 그 안의 마크다운 파일을 트리로 봅니다.";
     const openButton = document.createElement("button");
-    openButton.textContent = `폴더 열기 (${formatKeys("Mod+Alt+O")})`;
+    openButton.textContent = "폴더 열기";
     openButton.addEventListener("click", () => this.callbacks.chooseFolder());
-    this.emptyElement.append(message, openButton);
+    this.emptyElement.append(openButton);
     if (recent.length) {
       const heading = document.createElement("h4");
       heading.textContent = "최근 폴더";

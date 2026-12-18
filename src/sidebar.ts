@@ -19,14 +19,16 @@ interface SidebarCallbacks {
   activePath: () => string | undefined;
   chooseFolder: () => void;
   notify: (message: string) => void;
+  treeOptions: () => { showHidden: boolean; ignored: string[] };
+  hideMarkdownExtension: () => boolean;
 }
 
 const STORAGE = {
-  folder: "mdviewer.folder",
-  recent: "mdviewer.recentFolders",
-  visible: "mdviewer.sidebarVisible",
-  width: "mdviewer.sidebarWidth",
-  expandedPrefix: "mdviewer.expanded:",
+  folder: "mdfolio.folder",
+  recent: "mdfolio.recentFolders",
+  visible: "mdfolio.sidebarVisible",
+  width: "mdfolio.sidebarWidth",
+  expandedPrefix: "mdfolio.expanded:",
 };
 const MAX_RECENT_FOLDERS = 15;
 const MIN_WIDTH = 180;
@@ -37,6 +39,12 @@ const MAX_FILTER_RESULTS = 300;
 const INDENT_PX = 14;
 const MARKDOWN_SUFFIX = /\.(md|markdown|mdown|mkd|mdx)$/i;
 const OPEN_OTHER_FOLDER = "__open-other__";
+const ICON_ATTRIBUTES = 'viewBox="0 0 16 16" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"';
+const SIDEBAR_ICONS = {
+  refresh: `<svg ${ICON_ATTRIBUTES}><path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9"/><path d="M13.5 2.5v3h-3"/></svg>`,
+  collapseAll: `<svg ${ICON_ATTRIBUTES}><rect x="3.5" y="5.5" width="10" height="8" rx="1.2"/><path d="M1.5 11.5v-8a1 1 0 0 1 1-1h8"/><path d="M6.5 10.5l2-2 2 2"/></svg>`,
+  openFolder: `<svg ${ICON_ATTRIBUTES}><path d="M1.5 12.5v-8a1 1 0 0 1 1-1h3.2l1.5 1.5h5.3a1 1 0 0 1 1 1v1.5"/><path d="M1.5 12.5l1.8-5h11.2l-1.8 5z"/></svg>`,
+};
 const FORGET_CURRENT_FOLDER = "__forget-current__";
 
 function scoreFrom(needle: string, haystack: string, start: number): number | null {
@@ -94,6 +102,8 @@ export class Sidebar {
     private readonly element: HTMLElement,
     private readonly resizer: HTMLElement,
     private readonly callbacks: SidebarCallbacks,
+    /** 마지막 폴더를 기억할지 - 첫 창만 기억하고 새 창은 기억하지 않는다(창끼리 덮어쓰지 않게) */
+    private readonly persistFolder = true,
   ) {
     const header = document.createElement("div");
     header.className = "sidebar-header";
@@ -103,9 +113,9 @@ export class Sidebar {
     const actions = document.createElement("div");
     actions.className = "sidebar-actions";
     actions.append(
-      this.button("⟳", "트리 새로 고침", () => void this.refresh()),
-      this.button("⊟", "모두 접기", () => this.collapseAll()),
-      this.button("⋯", `다른 폴더 열기 (${formatKeys("Mod+Alt+O")})`, () => this.callbacks.chooseFolder()),
+      this.button(SIDEBAR_ICONS.refresh, "트리 새로 고침", () => void this.refresh()),
+      this.button(SIDEBAR_ICONS.collapseAll, "모든 폴더 접기", () => this.collapseAll()),
+      this.button(SIDEBAR_ICONS.openFolder, `다른 폴더 열기 (${formatKeys("Mod+Alt+O")})`, () => this.callbacks.chooseFolder()),
     );
     header.append(this.folderSelect, actions);
     this.filterInput = document.createElement("input");
@@ -135,9 +145,9 @@ export class Sidebar {
     this.applyVisibility();
   }
 
-  private button(label: string, title: string, onClick: () => void): HTMLButtonElement {
+  private button(icon: string, title: string, onClick: () => void): HTMLButtonElement {
     const button = document.createElement("button");
-    button.textContent = label;
+    button.innerHTML = icon;
     button.dataset.tip = title;
     button.setAttribute("aria-label", title);
     button.addEventListener("click", onClick);
@@ -145,7 +155,7 @@ export class Sidebar {
   }
 
   get lastFolder(): string | null {
-    return localStorage.getItem(STORAGE.folder);
+    return this.persistFolder ? localStorage.getItem(STORAGE.folder) : null;
   }
 
   recentFolders(): string[] {
@@ -201,7 +211,7 @@ export class Sidebar {
   async open(folder: string, showSidebar = true): Promise<boolean> {
     let tree: TreeNode[];
     try {
-      tree = await invoke<TreeNode[]>("list_markdown_tree", { root: folder });
+      tree = await invoke<TreeNode[]>("list_markdown_tree", { root: folder, options: this.callbacks.treeOptions() });
     } catch (error) {
       this.callbacks.notify(`폴더를 열 수 없습니다: ${error}`);
       this.forgetFolder(folder);
@@ -212,7 +222,7 @@ export class Sidebar {
     this.expanded = new Set(readJson<string[]>(STORAGE.expandedPrefix + folder, []));
     this.filter = "";
     this.filterInput.value = "";
-    localStorage.setItem(STORAGE.folder, folder);
+    if (this.persistFolder) localStorage.setItem(STORAGE.folder, folder);
     const recent = [folder, ...this.recentFolders().filter((candidate) => candidate !== folder)].slice(0, MAX_RECENT_FOLDERS);
     localStorage.setItem(STORAGE.recent, JSON.stringify(recent));
     void invoke("watch_folder", { root: folder }).catch(() => undefined);
@@ -276,7 +286,7 @@ export class Sidebar {
   close(): void {
     this.folder = null;
     this.tree = [];
-    localStorage.removeItem(STORAGE.folder);
+    if (this.persistFolder) localStorage.removeItem(STORAGE.folder);
     void invoke("unwatch_folder").catch(() => undefined);
     this.render();
   }
@@ -289,7 +299,7 @@ export class Sidebar {
   async refresh(): Promise<void> {
     if (!this.folder) return;
     try {
-      this.tree = await invoke<TreeNode[]>("list_markdown_tree", { root: this.folder });
+      this.tree = await invoke<TreeNode[]>("list_markdown_tree", { root: this.folder, options: this.callbacks.treeOptions() });
       this.render();
     } catch (error) {
       this.callbacks.notify(`폴더를 다시 읽지 못했습니다: ${error}`);
@@ -355,7 +365,7 @@ export class Sidebar {
     row.style.paddingLeft = `${8 + depth * INDENT_PX + 14}px`;
     const label = document.createElement("span");
     label.className = "tree-label";
-    label.textContent = name.replace(MARKDOWN_SUFFIX, "");
+    label.textContent = this.callbacks.hideMarkdownExtension() ? name.replace(MARKDOWN_SUFFIX, "") : name;
     row.append(label);
     if (hint) {
       const hintElement = document.createElement("span");

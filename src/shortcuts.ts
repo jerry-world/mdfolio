@@ -17,6 +17,9 @@ export const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
   {
     title: "파일",
     items: [
+      ["Mod+,", "설정"],
+      ["Mod+N", "새 창"],
+      ["Mod+Shift+N", "탭을 새 창으로 옮기기"],
       ["Mod+O", "파일 열기"],
       ["Mod+Alt+O", "폴더 열기(사이드바에 트리)"],
       ["Mod+P", "빠른 열기(폴더 안 파일 이름으로 찾기)"],
@@ -47,7 +50,8 @@ export const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
       ["Mod+Alt+\\", "2칸 좌우/상하 전환"],
       ["Mod+Alt+→ / Mod+Alt+←", "다음 / 이전 칸으로"],
       ["Mod+Alt+Shift+→ / Mod+Alt+Shift+←", "탭을 다음 / 이전 칸으로 보내기"],
-      ["끌기", "탭을 본문 왼쪽·오른쪽 1/4 에 놓으면 그쪽에 새 칸"],
+      ["탭 끌기", "칸의 왼쪽·오른쪽 끝까지 끌면 열을 늘려 옆에, 아래 끝까지 끌면 줄을 늘려 아래에 새 칸(미리보기). 빈자리면 그 자리에"],
+      ["⠿ 끌기", "칸 순서 바꾸기(다른 칸 위로 끌면 자리 바꿈, 빈자리에 놓으면 고정)"],
     ],
   },
   {

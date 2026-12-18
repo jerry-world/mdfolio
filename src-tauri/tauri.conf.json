@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MD Viewer",
+  "productName": "MDFolio",
   "version": "0.1.0",
-  "identifier": "dev.local.mdviewer",
+  "identifier": "dev.jerryworld.mdfolio",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://localhost:1420",
@@ -14,12 +14,14 @@
     "windows": [
       {
         "label": "main",
-        "title": "MD Viewer",
+        "title": "MDFolio",
         "width": 1200,
         "height": 860,
         "minWidth": 520,
         "minHeight": 360,
-        "dragDropEnabled": true
+        "dragDropEnabled": true,
+        "titleBarStyle": "Overlay",
+        "hiddenTitle": true
       }
     ],
     "security": {
@@ -27,7 +29,9 @@
       "assetProtocol": {
         "enable": true,
         "scope": {
-          "allow": ["**"],
+          "allow": [
+            "**"
+          ],
           "requireLiteralLeadingDot": false
         }
       }
@@ -40,19 +44,28 @@
     "shortDescription": "가벼운 마크다운 뷰어",
     "fileAssociations": [
       {
-        "ext": ["md", "markdown", "mdown", "mkd"],
+        "ext": [
+          "md",
+          "markdown",
+          "mdown",
+          "mkd"
+        ],
         "name": "Markdown",
         "description": "Markdown document",
         "role": "Viewer",
         "mimeType": "text/markdown",
-        "contentTypes": ["net.daringfireball.markdown"]
+        "contentTypes": [
+          "net.daringfireball.markdown"
+        ]
       },
       {
         "ext": [],
         "name": "Folder",
         "role": "Viewer",
         "rank": "Alternate",
-        "contentTypes": ["public.folder"]
+        "contentTypes": [
+          "public.folder"
+        ]
       }
     ],
     "icon": [
@@ -61,6 +74,10 @@
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "resources": {
+      "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md"
+    },
+    "copyright": "© 2026 jerry-world"
   }
 }

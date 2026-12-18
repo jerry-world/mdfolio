@@ -1,16 +1,27 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "MD Viewer 기본 창 권한",
-  "windows": ["main"],
+  "description": "MDFolio 기본 창 권한",
+  "windows": [
+    "main",
+    "window-*"
+  ],
   "permissions": [
     "core:default",
     "core:window:allow-set-title",
+    "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-toggle-maximize",
     "opener:default",
     {
       "identifier": "opener:allow-open-path",
-      "allow": [{ "path": "**" }]
+      "allow": [
+        {
+          "path": "**"
+        }
+      ]
     },
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "dialog:allow-ask"
   ]
 }

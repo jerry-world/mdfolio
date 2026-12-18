@@ -190,6 +190,14 @@ export function upgradeCallouts(root: ParentNode): void {
   });
 }
 
+// 설정에서 Mermaid 그리기를 끄면 다이어그램 대신 원문 코드를 보여 준다
+export function showMermaidSource(root: ParentNode, sources: string[]): void {
+  root.querySelectorAll<HTMLElement>(".mermaid-block").forEach((block) => {
+    block.innerHTML = `<pre><code>${escapeHtml(sources[Number(block.dataset.mermaidIndex)] ?? "")}</code></pre>`;
+    block.classList.add("mermaid-source");
+  });
+}
+
 let mermaidCounter = 0;
 
 export async function renderMermaid(root: ParentNode, sources: string[], dark: boolean): Promise<void> {

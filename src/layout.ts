@@ -15,9 +15,17 @@ export const MAX_PANES = 6;
 export const MAX_CUSTOM_COLUMNS = 4;
 export const MAX_SPAN_ROWS = 4;
 
+export interface CellPosition {
+  /** 1부터(CSS grid 줄 번호) */
+  column: number;
+  row: number;
+}
+
 export interface TileSpan {
   columns: number;
   rows: number;
+  /** 고정 자리 - 빈자리를 눌러 만든 칸. 없으면 순서대로 첫 빈자리 */
+  pin?: CellPosition;
 }
 
 export interface Placement {
@@ -37,7 +45,8 @@ export interface LayoutState {
   locked: boolean;
   /** 고정 배치마다 경계선을 끌어 정한 칸 비율(배치마다 따로 기억) */
   tracks: Partial<Record<PresetMode, Tracks>>;
-  customColumns: number;
+  /** 사용자 지정 배치의 열 수. null 이면 자동(칸 수의 √) - safety 영상 벽 gridColumns 와 같다 */
+  customColumns: number | null;
   /** 사용자 지정 배치에서 칸(분할 창 순서)마다 차지하는 크기, 없으면 1×1 */
   spans: TileSpan[];
 }
@@ -56,7 +65,7 @@ export function defaultTracks(mode: PresetMode): Tracks {
 }
 
 export function defaultLayout(): LayoutState {
-  return { mode: "single", locked: false, tracks: {}, customColumns: 2, spans: [] };
+  return { mode: "single", locked: false, tracks: {}, customColumns: null, spans: [] };
 }
 
 // 분할 창 수가 바뀌면 그 수에 맞는 배치로 넘어간다. 사용자 지정은 그대로, 2칸은 좌우/상하 중 쓰던 쪽을 지킨다
@@ -73,14 +82,38 @@ export function autoColumns(count: number): number {
   return Math.min(MAX_CUSTOM_COLUMNS, Math.max(1, Math.ceil(Math.sqrt(count))));
 }
 
+export function effectiveColumns(customColumns: number | null, count: number): number {
+  return customColumns ?? autoColumns(count);
+}
+
+// 끄는 항목을 대상 항목 자리로 옮기고 나머지는 밀어낸다(safety 영상 벽 moveSiteTo 와 같은 규칙)
+export function moveItemTo<T>(order: T[], moving: T, target: T): T[] {
+  const from = order.indexOf(moving);
+  const to = order.indexOf(target);
+  if (from < 0 || to < 0 || from === to) return order;
+  const next = order.filter((item) => item !== moving);
+  next.splice(to, 0, moving);
+  return next;
+}
+
+function validPin(pin: unknown): CellPosition | undefined {
+  if (!pin || typeof pin !== "object") return undefined;
+  const { column, row } = pin as Partial<CellPosition>;
+  return Number.isInteger(column) && Number.isInteger(row) && column! >= 1 && row! >= 1 ? { column: column!, row: row! } : undefined;
+}
+
 function clampSpan(span: TileSpan | undefined, columns: number): TileSpan {
-  return {
+  const clamped: TileSpan = {
     columns: Math.min(columns, Math.max(1, Math.round(span?.columns ?? 1))),
     rows: Math.min(MAX_SPAN_ROWS, Math.max(1, Math.round(span?.rows ?? 1))),
   };
+  const pin = validPin(span?.pin);
+  if (pin) clamped.pin = pin;
+  return clamped;
 }
 
-// 칸을 순서대로 앞에서부터 들어갈 수 있는 첫 빈자리에 놓는다(빈칸 채우기). 칸 폭은 열 수를 넘지 않게 줄인다
+// 고정 자리(pin)가 있는 칸을 먼저 놓고, 나머지는 순서대로 앞에서부터 들어갈 수 있는 첫 빈자리에 놓는다(빈칸 채우기).
+// 칸 폭은 열 수를 넘지 않게 줄이고, 고정 자리가 열 밖이거나 겹치면 그 칸은 순서대로 놓는다
 export function packTiles(spans: (TileSpan | undefined)[], columns: number): { placements: Placement[]; rows: number } {
   const taken: boolean[][] = [];
   let rows = 0;
@@ -91,21 +124,51 @@ export function packTiles(spans: (TileSpan | undefined)[], columns: number): { p
     }
     return true;
   };
-  const placements = spans.map((raw) => {
-    const span = clampSpan(raw, columns);
-    for (let row = 0; ; row += 1) {
+  const take = (row: number, column: number, span: TileSpan): Placement => {
+    for (let r = row; r < row + span.rows; r += 1) {
+      taken[r] ??= [];
+      for (let c = column; c < column + span.columns; c += 1) taken[r][c] = true;
+    }
+    rows = Math.max(rows, row + span.rows);
+    return { column: column + 1, row: row + 1, columns: span.columns, rows: span.rows };
+  };
+  const clamped = spans.map((raw) => clampSpan(raw, columns));
+  const placements: (Placement | undefined)[] = clamped.map((span) => {
+    if (!span.pin) return undefined;
+    const row = span.pin.row - 1;
+    const column = span.pin.column - 1;
+    return isFree(row, column, span) ? take(row, column, span) : undefined;
+  });
+  clamped.forEach((span, index) => {
+    if (placements[index]) return;
+    for (let row = 0; !placements[index]; row += 1) {
       for (let column = 0; column < columns; column += 1) {
-        if (!isFree(row, column, span)) continue;
-        for (let r = row; r < row + span.rows; r += 1) {
-          taken[r] ??= [];
-          for (let c = column; c < column + span.columns; c += 1) taken[r][c] = true;
+        if (isFree(row, column, span)) {
+          placements[index] = take(row, column, span);
+          break;
         }
-        rows = Math.max(rows, row + span.rows);
-        return { column: column + 1, row: row + 1, columns: span.columns, rows: span.rows };
       }
     }
   });
-  return { placements, rows: Math.max(rows, 1) };
+  return { placements: placements as Placement[], rows: Math.max(rows, 1) };
+}
+
+// 격자 안(쓰인 행까지)에서 어떤 칸도 차지하지 않은 자리
+export function emptyCells(placements: Placement[], rows: number, columns: number): CellPosition[] {
+  const empty: CellPosition[] = [];
+  for (let row = 1; row <= rows; row += 1) {
+    for (let column = 1; column <= columns; column += 1) {
+      const covered = placements.some(
+        (placement) =>
+          column >= placement.column &&
+          column < placement.column + placement.columns &&
+          row >= placement.row &&
+          row < placement.row + placement.rows,
+      );
+      if (!covered) empty.push({ column, row });
+    }
+  }
+  return empty;
 }
 
 function positiveNumbers(value: unknown, length: number): number[] | null {
@@ -129,6 +192,6 @@ export function restoreLayout(raw: unknown): LayoutState {
   if (typeof source.customColumns === "number") {
     layout.customColumns = Math.min(MAX_CUSTOM_COLUMNS, Math.max(1, Math.round(source.customColumns)));
   }
-  if (Array.isArray(source.spans)) layout.spans = source.spans.map((span) => clampSpan(span, layout.customColumns));
+  if (Array.isArray(source.spans)) layout.spans = source.spans.map((span) => clampSpan(span, MAX_CUSTOM_COLUMNS));
   return layout;
 }

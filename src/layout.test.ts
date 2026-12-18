@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { defaultLayout, modeForCount, packTiles, restoreLayout } from "./layout";
+import { autoColumns, defaultLayout, effectiveColumns, emptyCells, modeForCount, moveItemTo, packTiles, restoreLayout } from "./layout";
 
 describe("modeForCount", () => {
   it("follows the pane count for preset layouts", () => {
@@ -57,5 +57,52 @@ describe("restoreLayout", () => {
     const layout = restoreLayout({ tracks: { columns2: { columns: [1], rows: [1] }, grid4: { columns: [2, 1], rows: [1, 3] } } });
     expect(layout.tracks.columns2).toBeUndefined();
     expect(layout.tracks.grid4).toEqual({ columns: [2, 1], rows: [1, 3] });
+  });
+});
+
+describe("pinned tiles and empty cells", () => {
+  it("leaves the bottom-right cell empty for three panes in two columns", () => {
+    const { placements, rows } = packTiles([undefined, undefined, undefined], 2);
+    expect(emptyCells(placements, rows, 2)).toEqual([{ column: 2, row: 2 }]);
+  });
+
+  it("puts a pinned pane exactly on the chosen cell even when earlier cells are free", () => {
+    const { placements, rows } = packTiles([undefined, { columns: 1, rows: 1, pin: { column: 2, row: 2 } }], 2);
+    expect(placements[1]).toEqual({ column: 2, row: 2, columns: 1, rows: 1 });
+    expect(placements[0]).toMatchObject({ column: 1, row: 1 });
+    expect(emptyCells(placements, rows, 2)).toEqual([
+      { column: 2, row: 1 },
+      { column: 1, row: 2 },
+    ]);
+  });
+
+  it("falls back to reading order when the pin is outside the grid", () => {
+    const { placements } = packTiles([{ columns: 1, rows: 1, pin: { column: 5, row: 1 } }], 2);
+    expect(placements[0]).toMatchObject({ column: 1, row: 1 });
+  });
+
+  it("keeps valid pins when restoring", () => {
+    const layout = restoreLayout({ mode: "custom", spans: [{ columns: 1, rows: 1, pin: { column: 2, row: 2 } }, { pin: { column: "x" } }] });
+    expect(layout.spans[0].pin).toEqual({ column: 2, row: 2 });
+    expect(layout.spans[1].pin).toBeUndefined();
+  });
+});
+
+describe("dynamic custom grid", () => {
+  it("grows the column count with the square root of the pane count", () => {
+    expect([1, 2, 3, 4, 5, 6].map(autoColumns)).toEqual([1, 2, 2, 2, 3, 3]);
+    expect(effectiveColumns(null, 5)).toBe(3);
+    expect(effectiveColumns(2, 5)).toBe(2);
+  });
+
+  it("moves the dragged item into the target slot and shifts the rest", () => {
+    expect(moveItemTo(["a", "b", "c", "d"], "a", "c")).toEqual(["b", "c", "a", "d"]);
+    expect(moveItemTo(["a", "b", "c", "d"], "d", "b")).toEqual(["a", "d", "b", "c"]);
+    expect(moveItemTo(["a", "b"], "a", "a")).toEqual(["a", "b"]);
+  });
+
+  it("restores the automatic column count as null", () => {
+    expect(restoreLayout({ customColumns: null }).customColumns).toBeNull();
+    expect(defaultLayout().customColumns).toBeNull();
   });
 });

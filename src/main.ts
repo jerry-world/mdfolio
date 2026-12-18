@@ -1,24 +1,44 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { open as openDialog } from "@tauri-apps/plugin-dialog";
+import { getName, getVersion } from "@tauri-apps/api/app";
+import { resolveResource } from "@tauri-apps/api/path";
+import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./styles.css";
 import { applyDocumentTheme, documentStyleSheet, type ResolvedTheme } from "./doc-styles";
 import { Finder, type FindResult } from "./find";
 import { basename, dirname, isExternalUrl, isMarkdownPath, resolvePath } from "./paths";
-import { renderMarkdown, renderMermaid, slugify, upgradeCallouts } from "./render";
+import { renderMarkdown, renderMermaid, showMermaidSource, slugify, upgradeCallouts } from "./render";
+import {
+  DOC_FONTS,
+  DOC_WIDTHS,
+  type DocFont,
+  type DocWidth,
+  ignoredFolderList,
+  loadSettings,
+  onSettingsChangedElsewhere,
+  saveSettings,
+  type Settings,
+  STORAGE_PREFIX,
+} from "./settings";
 import { formatKeys, IS_MAC, SHORTCUT_GROUPS } from "./shortcuts";
 import { fuzzyScore, Sidebar } from "./sidebar";
 import { installTooltips } from "./tooltip";
 import {
   autoColumns,
+  type CellPosition,
   defaultLayout,
+  effectiveColumns,
+  emptyCells,
+  moveItemTo,
   defaultTracks,
   isPreset,
   type LayoutMode,
   type LayoutState,
+  type Placement,
+  type TileSpan,
   MAX_CUSTOM_COLUMNS,
   MAX_PANES,
   MAX_SPAN_ROWS,
@@ -85,12 +105,16 @@ type DropTarget =
   | { kind: "tab"; pane: Pane; index: number; marker: HTMLElement; side: "before" | "after" }
   | { kind: "end"; pane: Pane }
   | { kind: "pane"; pane: Pane }
-  | { kind: "split"; pane: Pane; side: "before" | "after" };
+  | { kind: "insert"; pane: Pane; side: "before" | "after"; axis: "horizontal" | "vertical" }
+  | { kind: "cell"; cell: CellPosition; marker: HTMLElement };
 
-const APP_NAME = "MD Viewer";
+const APP_NAME = "MDFolio";
 const MAX_CLOSED = 30;
 const DRAG_THRESHOLD = 5;
-const SPLIT_ZONE_RATIO = 0.25;
+const EDGE_ZONE_PX = 56;
+const EDGE_ZONE_MAX_RATIO = 0.15;
+// 끌기를 막 시작했을 때 칸 윗부분을 스치기만 해도 배치가 바뀌어 보이지 않게, 이만큼 움직이기 전에는 칸을 넣는 미리보기를 하지 않는다
+const LAYOUT_PREVIEW_MIN_DRAG_PX = 24;
 const RELOAD_DEBOUNCE_MS = 120;
 const SAVE_DEBOUNCE_MS = 400;
 const MIN_PANE_SIZE = 160;
@@ -99,7 +123,11 @@ const DEFAULT_ZOOM_INDEX = ZOOM_STEPS.indexOf(1);
 const THEME_ORDER: ThemeMode[] = ["auto", "light", "dark"];
 const THEME_LABELS: Record<ThemeMode, string> = { auto: "시스템 설정 따르기", light: "라이트", dark: "다크" };
 const OPEN_FILTER_EXTENSIONS = ["md", "markdown", "mdown", "mkd", "mdx", "txt"];
-const STORAGE = { session: "mdviewer.session", theme: "mdviewer.theme", zoom: "mdviewer.zoom" };
+const STORAGE = { session: "mdfolio.session", theme: "mdfolio.theme", zoom: "mdfolio.zoom" };
+const currentWindow = getCurrentWebviewWindow();
+const IS_MAIN_WINDOW = currentWindow.label === "main";
+// 탭·배치는 창마다 따로 저장한다. 앱을 다시 켜면 첫 창(main)만 복원한다
+const SESSION_KEY = IS_MAIN_WINDOW ? STORAGE.session : `${STORAGE.session}.${currentWindow.label}`;
 
 const panesElement = document.getElementById("panes") as HTMLDivElement;
 const overlay = document.getElementById("overlay") as HTMLDivElement;
@@ -122,12 +150,16 @@ let nextId = 1;
 let saveTimer: number | undefined;
 let toastTimer: number | undefined;
 const reloadTimers = new Map<string, number>();
+let settings: Settings = loadSettings();
+const titlebarTitle = document.getElementById("titlebar-title") as HTMLDivElement;
 const sidebar = new Sidebar(document.getElementById("sidebar") as HTMLElement, document.getElementById("sidebar-resizer") as HTMLElement, {
   openFile: (path, inOtherPane) => void openFile(path, { pane: inOtherPane ? otherPane() : activePane() }),
   activePath: () => activeTab()?.path,
   chooseFolder: () => void showFolderDialog(),
   notify: showToast,
-});
+  treeOptions: () => ({ showHidden: settings.showHidden, ignored: ignoredFolderList(settings) }),
+  hideMarkdownExtension: () => settings.hideMdExtension,
+}, IS_MAIN_WINDOW);
 const MAX_QUICK_OPEN_RESULTS = 50;
 
 function readThemeMode(): ThemeMode {
@@ -255,7 +287,8 @@ async function paint(tab: Tab, text: string, keepScroll: boolean): Promise<void>
   tab.doc.innerHTML = rendered.html;
   upgradeCallouts(tab.doc);
   resolveImages(tab);
-  await renderMermaid(tab.doc, rendered.mermaidSources, resolvedTheme() === "dark");
+  if (settings.mermaid) await renderMermaid(tab.doc, rendered.mermaidSources, resolvedTheme() === "dark");
+  else showMermaidSource(tab.doc, rendered.mermaidSources);
   if (keepScroll) {
     tab.scrollTop = scroll;
     if (!tab.host.hidden) tab.host.scrollTop = scroll;
@@ -428,6 +461,29 @@ function closeActiveTab(): void {
   const tab = activeTabOf(pane);
   if (tab) closeTab(pane, tab);
   else if (state.panes.length > 1) removePane(pane, true);
+  else void appWindow.close();
+}
+
+async function openNewWindow(files: string[]): Promise<boolean> {
+  try {
+    await invoke("new_window", { request: { files, folder: sidebar.folder } });
+    return true;
+  } catch (error) {
+    showToast(`새 창을 열지 못했습니다: ${error}`);
+    return false;
+  }
+}
+
+function moveActiveTabToNewWindow(): void {
+  const pane = activePane();
+  const tab = activeTabOf(pane);
+  if (!tab) {
+    void openNewWindow([]);
+    return;
+  }
+  void openNewWindow([tab.path]).then((opened) => {
+    if (opened) closeTab(pane, tab, false);
+  });
 }
 
 function reopenClosedTab(): void {
@@ -488,7 +544,10 @@ function updateEmpty(pane: Pane): void {
 
 function updateWindowTitle(): void {
   const tab = activeTab();
-  void appWindow.setTitle(tab ? `${basename(tab.path)} - ${APP_NAME}` : APP_NAME);
+  const title = tab ? `${basename(tab.path)} - ${APP_NAME}` : APP_NAME;
+  void appWindow.setTitle(title);
+  titlebarTitle.textContent = title;
+  titlebarTitle.title = tab?.path ?? "";
   sidebar.highlight();
 }
 
@@ -506,6 +565,19 @@ const GRID_GAP_PX = 4;
 const LAYOUT_LOCKED_MESSAGE = "배치가 잠겨 있습니다 (배치 버튼에서 잠금 해제)";
 const gutterLayer = document.createElement("div");
 gutterLayer.className = "gutter-layer";
+const cellLayer = document.createElement("div");
+cellLayer.className = "cell-layer";
+const LAYOUT_ANIMATION_MS = 160;
+const PREVIEW_SETTLE_MS = 120;
+
+/** 끄는 동안 그릴 배치(칸 순서·크기). 놓으면 확정하고 지운다 */
+interface GridPreview {
+  elements: HTMLElement[];
+  spans: TileSpan[];
+  custom: boolean;
+  /** 열 수 설정(없으면 지금 설정, null 이면 자동) */
+  columns?: number | null;
+}
 const layoutPopover = document.createElement("div");
 layoutPopover.id = "layout-popover";
 layoutPopover.hidden = true;
@@ -618,27 +690,172 @@ function fitSpans(): void {
   spans.length = state.panes.length;
 }
 
-function applyGrid(): void {
+// preview 가 있으면 끄는 동안의 미리보기 배치로, 없으면 지금 배치로 그린다. 칸 자리는 순서대로 명시해 DOM 을 옮기지 않는다(스크롤 유지)
+function applyGrid(preview?: GridPreview): void {
   const layout = state.layout;
   fitSpans();
-  if (isPreset(layout.mode)) {
+  const elements = preview?.elements ?? state.panes.map((pane) => pane.element);
+  const spans = preview?.spans ?? layout.spans;
+  const custom = preview?.custom ?? layout.mode === "custom";
+  if (!custom && isPreset(layout.mode)) {
     const tracks = layout.tracks[layout.mode] ?? defaultTracks(layout.mode);
+    const columns = tracks.columns.length;
     panesElement.style.gridTemplateColumns = tracks.columns.map((value) => `minmax(0, ${value}fr)`).join(" ");
     panesElement.style.gridTemplateRows = tracks.rows.map((value) => `minmax(0, ${value}fr)`).join(" ");
-    state.panes.forEach((pane) => {
-      pane.element.style.gridColumn = "";
-      pane.element.style.gridRow = "";
+    elements.forEach((element, index) => {
+      element.style.gridColumn = String((index % columns) + 1);
+      element.style.gridRow = String(Math.floor(index / columns) + 1);
     });
-  } else {
-    const { placements, rows } = packTiles(layout.spans, layout.customColumns);
-    panesElement.style.gridTemplateColumns = `repeat(${layout.customColumns}, minmax(0, 1fr))`;
-    panesElement.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
-    placements.forEach((placement, index) => {
-      const element = state.panes[index].element;
-      element.style.gridColumn = `${placement.column} / span ${placement.columns}`;
-      element.style.gridRow = `${placement.row} / span ${placement.rows}`;
-    });
+    renderEmptyCells([]);
+    return;
   }
+  const columns = effectiveColumns(preview && preview.columns !== undefined ? preview.columns : layout.customColumns, elements.length);
+  const { placements, rows } = packTiles(spans, columns);
+  panesElement.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
+  panesElement.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
+  placements.forEach((placement, index) => {
+    elements[index].style.gridColumn = `${placement.column} / span ${placement.columns}`;
+    elements[index].style.gridRow = `${placement.row} / span ${placement.rows}`;
+  });
+  renderEmptyCells(emptyCells(placements, rows, columns));
+}
+
+// 칸이 새 자리로 옮겨 갈 때 미끄러지듯 움직이게 한다(FLIP: 옮기기 전 자리 → 옮긴 자리)
+function animateGrid(change: () => void): void {
+  const elements = [...state.panes.map((pane) => pane.element), ...Array.from(cellLayer.children)] as HTMLElement[];
+  const before = new Map(elements.map((element) => [element, element.getBoundingClientRect()]));
+  change();
+  for (const [element, from] of before) {
+    if (!element.isConnected) continue;
+    const to = element.getBoundingClientRect();
+    if (!to.width || !to.height) continue;
+    const dx = from.left - to.left;
+    const dy = from.top - to.top;
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(from.width - to.width) < 1 && Math.abs(from.height - to.height) < 1) continue;
+    element.animate(
+      [
+        { transformOrigin: "top left", transform: `translate(${dx}px, ${dy}px) scale(${from.width / to.width}, ${from.height / to.height})` },
+        { transformOrigin: "top left", transform: "none" },
+      ],
+      { duration: LAYOUT_ANIMATION_MS, easing: "ease-out" },
+    );
+  }
+}
+
+// 사용자 지정 배치의 빈자리 - 누르면 그 자리에 칸을 만들고, 탭을 끌어 놓으면 그 자리에 칸을 만들어 옮긴다
+function renderEmptyCells(cells: CellPosition[]): void {
+  const placeholder = cellLayer.querySelector(".pane-placeholder");
+  const show = !state.layout.locked && state.panes.length < MAX_PANES;
+  const elements = (show ? cells : []).map((cell) => {
+    const element = document.createElement("div");
+    element.className = "empty-cell";
+    element.style.gridColumn = String(cell.column);
+    element.style.gridRow = String(cell.row);
+    element.dataset.column = String(cell.column);
+    element.dataset.row = String(cell.row);
+    const button = document.createElement("button");
+    button.textContent = "＋ 여기에 칸 만들기";
+    button.addEventListener("click", () => void addPaneAtCell(cell));
+    const hint = document.createElement("span");
+    hint.textContent = "탭을 끌어다 놓아도 됩니다";
+    element.append(button, hint);
+    return element;
+  });
+  cellLayer.replaceChildren(...elements, ...(placeholder ? [placeholder] : []));
+}
+
+function switchToCustom(): void {
+  if (state.layout.mode === "custom") return;
+  state.layout.mode = "custom";
+  state.layout.customColumns = null;
+}
+
+function addPaneAtCell(cell: CellPosition): Pane | null {
+  if (state.layout.locked || state.panes.length >= MAX_PANES) return addPane(activePane(), "after");
+  switchToCustom();
+  const pane = addPane(state.panes[state.panes.length - 1], "after");
+  if (!pane) return null;
+  state.layout.spans[state.panes.indexOf(pane)] = { columns: 1, rows: 1, pin: cell };
+  applyGrid();
+  setActivePane(pane);
+  scheduleSave();
+  return pane;
+}
+
+interface InsertPlan {
+  columns: number;
+  /** 지금 칸들의 새 크기·고정 자리(state.panes 순서) */
+  spans: TileSpan[];
+  newSpan: TileSpan;
+  index: number;
+}
+
+function currentPlacements(): { columns: number; placements: Placement[] } {
+  const layout = state.layout;
+  if (isPreset(layout.mode)) {
+    const columns = PRESETS[layout.mode].columns;
+    return {
+      columns,
+      placements: state.panes.map((_, index) => ({ column: (index % columns) + 1, row: Math.floor(index / columns) + 1, columns: 1, rows: 1 })),
+    };
+  }
+  const columns = effectiveColumns(layout.customColumns, state.panes.length);
+  return { columns, placements: packTiles(layout.spans, columns).placements };
+}
+
+// 가장자리에 놓을 때 새 칸 자리를 정한다. 지금 칸들은 보이는 자리에 고정하고,
+// 왼쪽·오른쪽이면 열을 하나 늘려 같은 줄에서 그 뒤 칸만 오른쪽으로 밀고(최대 4열, 넘으면 순서대로 채움),
+// 위·아래면 같은 열에서 그 아래 칸만 한 줄 내린다. 다른 줄·열은 그대로라 새 열·줄의 나머지는 빈자리로 남는다
+function planInsert(reference: Pane, side: PaneSide, axis: "horizontal" | "vertical"): InsertPlan {
+  const { columns, placements } = currentPlacements();
+  const targetIndex = state.panes.indexOf(reference);
+  const index = targetIndex + (side === "after" ? 1 : 0);
+  const target = placements[targetIndex];
+  const pinned = (placement: Placement): TileSpan => ({
+    columns: placement.columns,
+    rows: placement.rows,
+    pin: { column: placement.column, row: placement.row },
+  });
+  if (axis === "horizontal") {
+    if (columns >= MAX_CUSTOM_COLUMNS) {
+      return { columns, spans: state.layout.spans.map((span) => ({ columns: span.columns, rows: span.rows })), newSpan: { columns: 1, rows: 1 }, index };
+    }
+    const insertColumn = side === "after" ? target.column + target.columns : target.column;
+    const spans = placements.map((placement) => {
+      const span = pinned(placement);
+      if (placement.row === target.row && placement.column >= insertColumn) span.pin!.column += 1;
+      return span;
+    });
+    return { columns: columns + 1, spans, newSpan: { columns: 1, rows: 1, pin: { column: insertColumn, row: target.row } }, index };
+  }
+  const insertRow = side === "after" ? target.row + target.rows : target.row;
+  const spans = placements.map((placement) => {
+    const span = pinned(placement);
+    if (placement.column === target.column && placement.row >= insertRow) span.pin!.row += 1;
+    return span;
+  });
+  return { columns, spans, newSpan: { columns: 1, rows: 1, pin: { column: target.column, row: insertRow } }, index };
+}
+
+// 탭을 칸 가장자리로 끌어 놓았을 때 - 고정 배치였으면 사용자 지정(열 수 자동)으로 넘어가 순서대로 가로로 붙고, 줄이 차면 세로로 늘어난다
+function insertPaneNextTo(reference: Pane, side: PaneSide, axis: "horizontal" | "vertical"): Pane | null {
+  if (state.layout.locked) {
+    showToast(LAYOUT_LOCKED_MESSAGE);
+    return null;
+  }
+  if (state.panes.length >= MAX_PANES) {
+    showToast(`칸은 ${MAX_PANES}개까지 만들 수 있습니다`);
+    return null;
+  }
+  const plan = planInsert(reference, side, axis);
+  switchToCustom();
+  state.layout.customColumns = plan.columns;
+  state.layout.spans = plan.spans;
+  const pane = createPane(reference, side);
+  state.layout.spans[state.panes.indexOf(pane)] = plan.newSpan;
+  layoutPanes();
+  scheduleSave();
+  return pane;
 }
 
 // 분할 창 DOM 을 다시 배치하면 스크롤 위치가 0으로 돌아가므로, 순서가 그대로면 옮기지 않고 바뀐 경우만 되돌린다
@@ -646,7 +863,7 @@ function layoutPanes(): void {
   state.layingOut = true;
   const layout = state.layout;
   panesElement.className = `layout-${layout.mode}${layout.locked ? " locked" : ""}`;
-  const wanted = [...state.panes.map((pane) => pane.element), gutterLayer];
+  const wanted = [...state.panes.map((pane) => pane.element), cellLayer, gutterLayer];
   const current = Array.from(panesElement.children);
   if (wanted.length !== current.length || wanted.some((element, index) => element !== current[index])) {
     panesElement.replaceChildren(...wanted);
@@ -741,17 +958,18 @@ function startSpanDrag(event: PointerEvent, pane: Pane): void {
   handle.setPointerCapture(event.pointerId);
   beginLayoutEdit();
   const area = panesElement.getBoundingClientRect();
-  const rows = packTiles(layout.spans, layout.customColumns).rows;
-  const cellWidth = (area.width - GRID_GAP_PX * (layout.customColumns - 1)) / layout.customColumns;
+  const gridColumns = effectiveColumns(layout.customColumns, state.panes.length);
+  const rows = packTiles(layout.spans, gridColumns).rows;
+  const cellWidth = (area.width - GRID_GAP_PX * (gridColumns - 1)) / gridColumns;
   const cellHeight = (area.height - GRID_GAP_PX * (rows - 1)) / rows;
   const origin = pane.element.getBoundingClientRect();
   const onMove = (moveEvent: PointerEvent) => {
     const index = state.panes.indexOf(pane);
-    const columns = Math.min(layout.customColumns, Math.max(1, Math.round((moveEvent.clientX - origin.left + GRID_GAP_PX) / (cellWidth + GRID_GAP_PX))));
+    const columns = Math.min(gridColumns, Math.max(1, Math.round((moveEvent.clientX - origin.left + GRID_GAP_PX) / (cellWidth + GRID_GAP_PX))));
     const spanRows = Math.min(MAX_SPAN_ROWS, Math.max(1, Math.round((moveEvent.clientY - origin.top + GRID_GAP_PX) / (cellHeight + GRID_GAP_PX))));
     const span = layout.spans[index];
     if (span.columns === columns && span.rows === spanRows) return;
-    layout.spans[index] = { columns, rows: spanRows };
+    layout.spans[index] = { ...span, columns, rows: spanRows };
     applyGrid();
   };
   const onUp = () => {
@@ -776,9 +994,6 @@ function layoutIcon(mode: LayoutMode): string {
   return `<svg viewBox="0 0 24 18" width="24" height="18" aria-hidden="true" fill="currentColor" fill-opacity="0.55" stroke="currentColor" stroke-width="0.8">${cells[mode]}</svg>`;
 }
 
-const LAYOUT_BUTTON_ICON =
-  '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M8 2.5v11M1.5 8h6.5"/></svg>';
-
 function paneActionButton(pane: Pane, html: string, tip: string, action: (button: HTMLButtonElement) => void): HTMLButtonElement {
   const button = document.createElement("button");
   button.innerHTML = html;
@@ -792,13 +1007,22 @@ function paneActionButton(pane: Pane, html: string, tip: string, action: (button
   return button;
 }
 
+const GRIP_ICON =
+  '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true" fill="currentColor"><circle cx="6" cy="4" r="1.2"/><circle cx="10" cy="4" r="1.2"/><circle cx="6" cy="8" r="1.2"/><circle cx="10" cy="8" r="1.2"/><circle cx="6" cy="12" r="1.2"/><circle cx="10" cy="12" r="1.2"/></svg>';
+
 function renderPaneActions(pane: Pane): void {
-  const buttons = [
-    paneActionButton(pane, LAYOUT_BUTTON_ICON, `배치 고르기·사용자 지정·잠금 (${formatKeys("Mod+Alt+L")})`, (button) => toggleLayoutPicker(button)),
-  ];
-  if (state.panes.length > 1 && !state.layout.locked) {
-    buttons.push(paneActionButton(pane, "✕", "이 칸 닫기 (탭은 옆 칸으로 합쳐짐)", () => removePane(pane)));
+  const movable = state.panes.length > 1 && !state.layout.locked;
+  const buttons: HTMLElement[] = [];
+  if (movable) {
+    const grip = document.createElement("button");
+    grip.className = "pane-grip";
+    grip.innerHTML = GRIP_ICON;
+    grip.dataset.tip = "끌어서 칸 순서 바꾸기 - 다른 칸 위로 끌면 자리를 바꾸고, 빈자리에 놓으면 그 자리에 고정";
+    grip.setAttribute("aria-label", "칸 순서 바꾸기");
+    grip.addEventListener("pointerdown", (event) => startPaneDrag(event, pane));
+    buttons.push(grip);
   }
+  if (movable) buttons.push(paneActionButton(pane, "✕", "이 칸 닫기 (탭은 옆 칸으로 합쳐짐)", () => removePane(pane)));
   pane.actions.replaceChildren(...buttons);
 }
 
@@ -814,7 +1038,7 @@ function toggleLayoutPicker(anchor?: HTMLElement): void {
   }
   renderLayoutPicker();
   layoutPopover.hidden = false;
-  const target = (anchor ?? activePane().actions).getBoundingClientRect();
+  const target = (anchor ?? (document.getElementById("titlebar-layout") as HTMLElement)).getBoundingClientRect();
   const box = layoutPopover.getBoundingClientRect();
   layoutPopover.style.left = `${Math.max(6, Math.min(window.innerWidth - box.width - 6, target.right - box.width))}px`;
   layoutPopover.style.top = `${target.bottom + 6}px`;
@@ -843,20 +1067,27 @@ function renderLayoutPicker(): void {
     const custom = document.createElement("div");
     custom.className = "custom-controls";
     const label = document.createElement("span");
-    label.textContent = `열 수 ${layout.customColumns}`;
+    label.textContent =
+      layout.customColumns === null ? `열 수 자동(${autoColumns(state.panes.length)})` : `열 수 ${layout.customColumns}`;
     const minus = popoverButton("−", "열 하나 줄이기", () => changeCustomColumns(-1));
     const plus = popoverButton("+", "열 하나 늘리기", () => changeCustomColumns(1));
+    const auto = popoverButton("자동", "칸 수에 맞춰 열 수를 자동으로(√칸 수)", () => {
+      layout.customColumns = null;
+      layoutPanes();
+      scheduleSave();
+    });
     const add = popoverButton("칸 추가", `빈 칸 하나 더 (최대 ${MAX_PANES}칸)`, () => addPane(state.panes[state.panes.length - 1], "after"));
-    const reset = popoverButton("크기 초기화", "모든 칸을 1×1 로", () => {
+    const reset = popoverButton("크기 초기화", "모든 칸을 1×1 로, 고정 자리도 풀기", () => {
       layout.spans = layout.spans.map(() => ({ columns: 1, rows: 1 }));
       layoutPanes();
       scheduleSave();
     });
-    for (const button of [minus, plus, add, reset]) button.disabled = layout.locked;
-    custom.append(label, minus, plus, add, reset);
+    for (const button of [minus, plus, auto, add, reset]) button.disabled = layout.locked;
+    auto.disabled ||= layout.customColumns === null;
+    custom.append(label, minus, plus, auto, add, reset);
     const hint = document.createElement("p");
     hint.className = "popover-hint";
-    hint.textContent = "칸 오른쪽 아래 모서리를 끌면 그 칸의 크기가 바뀝니다";
+    hint.textContent = "칸 오른쪽 아래 모서리를 끌면 크기, 칸 위 ⠿ 를 끌면 순서가 바뀝니다. 탭을 칸 가장자리로 끌면 그 옆에 새 칸";
     children.push(custom, hint);
   }
   const lock = popoverButton(layout.locked ? "🔒 배치 잠금 해제" : "🔓 배치 잠그기", "잠그면 칸 수·크기·경계선을 바꿀 수 없습니다", toggleLayoutLock);
@@ -881,7 +1112,7 @@ document.addEventListener(
   (event) => {
     if (layoutPopover.hidden) return;
     const target = event.target as Element;
-    if (layoutPopover.contains(target) || target.closest?.(".pane-actions")) return;
+    if (layoutPopover.contains(target) || target.closest?.("#titlebar-layout")) return;
     closeLayoutPicker();
   },
   true,
@@ -896,7 +1127,8 @@ function toggleLayoutLock(): void {
 
 function changeCustomColumns(delta: number): void {
   const layout = state.layout;
-  layout.customColumns = Math.min(MAX_CUSTOM_COLUMNS, Math.max(1, layout.customColumns + delta));
+  const current = effectiveColumns(layout.customColumns, state.panes.length);
+  layout.customColumns = Math.min(MAX_CUSTOM_COLUMNS, Math.max(1, current + delta));
   layoutPanes();
   scheduleSave();
 }
@@ -904,7 +1136,7 @@ function changeCustomColumns(delta: number): void {
 function syncModeToCount(): void {
   const layout = state.layout;
   const next = modeForCount(state.panes.length, layout.mode);
-  if (next === "custom" && layout.mode !== "custom") layout.customColumns = autoColumns(state.panes.length);
+  if (next === "custom" && layout.mode !== "custom") layout.customColumns = null;
   layout.mode = next;
 }
 
@@ -956,7 +1188,7 @@ function setLayoutMode(mode: LayoutMode): void {
     return;
   }
   if (isPreset(mode)) resizePaneCount(paneCountOf(mode));
-  else if (layout.mode !== "custom") layout.customColumns = autoColumns(state.panes.length);
+  else if (layout.mode !== "custom") layout.customColumns = null;
   layout.mode = mode;
   layoutPanes();
   scheduleSave();
@@ -1102,6 +1334,7 @@ function clearDropMarkers(): void {
   document.querySelectorAll(".drop-before, .drop-after").forEach((element) => element.classList.remove("drop-before", "drop-after"));
   document.querySelectorAll(".tabbar.drop-end").forEach((element) => element.classList.remove("drop-end"));
   document.querySelectorAll(".drop-zone").forEach((element) => element.remove());
+  document.querySelectorAll(".empty-cell.drop-target").forEach((element) => element.classList.remove("drop-target"));
 }
 
 function showDropZone(pane: Pane, side: PaneSide | null): void {
@@ -1113,10 +1346,17 @@ function showDropZone(pane: Pane, side: PaneSide | null): void {
   pane.content.append(zone);
 }
 
-function findDropTarget(x: number, y: number): DropTarget | null {
+// undefined = 미리보기 자리(새 칸 자리표시) 위라 직전 판정을 그대로 둔다, null = 놓을 곳 없음
+function findDropTarget(x: number, y: number, source?: Pane): DropTarget | null | undefined {
   const element = document.elementFromPoint(x, y);
+  if (!element) return null;
+  if (element.closest(".pane-placeholder")) return undefined;
+  const cellElement = element.closest<HTMLElement>(".empty-cell");
+  if (cellElement) {
+    return { kind: "cell", cell: { column: Number(cellElement.dataset.column), row: Number(cellElement.dataset.row) }, marker: cellElement };
+  }
   const pane = paneFromElement(element);
-  if (!element || !pane) return null;
+  if (!pane) return null;
   const tabElement = element.closest<HTMLElement>(".tab");
   if (tabElement) {
     const tabIndex = pane.tabs.findIndex((tab) => String(tab.id) === tabElement.dataset.tabId);
@@ -1124,17 +1364,37 @@ function findDropTarget(x: number, y: number): DropTarget | null {
     const side = x < rect.left + rect.width / 2 ? "before" : "after";
     return { kind: "tab", pane, index: side === "before" ? tabIndex : tabIndex + 1, marker: tabElement, side };
   }
-  if (element.closest(".tabbar")) return { kind: "end", pane };
-  if (element.closest(".content")) {
-    const rect = pane.content.getBoundingClientRect();
-    const canSplit = !state.layout.locked && state.panes.length < MAX_PANES;
-    if (canSplit && x < rect.left + rect.width * SPLIT_ZONE_RATIO) return { kind: "split", pane, side: "before" };
-    if (canSplit && x > rect.right - rect.width * SPLIT_ZONE_RATIO) return { kind: "split", pane, side: "after" };
-    return { kind: "pane", pane };
-  }
-  return null;
+  if (element.closest(".pane-head")) return { kind: "end", pane };
+  if (!element.closest(".content")) return null;
+  if (state.layout.locked || state.panes.length >= MAX_PANES) return { kind: "pane", pane };
+  if (pane === source && pane.tabs.length === 1) return { kind: "pane", pane };
+  // 칸 바깥쪽 끝의 좁은 띠에서만 칸을 늘린다 - 왼쪽·오른쪽은 열, 아래는 줄. 위쪽은 탭을 잡자마자 지나가는 곳이라 쓰지 않는다
+  const rect = pane.content.getBoundingClientRect();
+  const horizontalZone = Math.min(EDGE_ZONE_PX, rect.width * EDGE_ZONE_MAX_RATIO);
+  const verticalZone = Math.min(EDGE_ZONE_PX, rect.height * EDGE_ZONE_MAX_RATIO);
+  const edges = [
+    { side: "before" as const, axis: "horizontal" as const, distance: (x - rect.left) / horizontalZone },
+    { side: "after" as const, axis: "horizontal" as const, distance: (rect.right - x) / horizontalZone },
+    { side: "after" as const, axis: "vertical" as const, distance: (rect.bottom - y) / verticalZone },
+  ].filter((edge) => edge.distance < 1);
+  if (!edges.length) return { kind: "pane", pane };
+  edges.sort((left, right) => left.distance - right.distance);
+  return { kind: "insert", pane, side: edges[0].side, axis: edges[0].axis };
 }
 
+function dropTargetKey(target: DropTarget | null): string {
+  if (!target) return "";
+  if (target.kind === "cell") return `cell:${target.cell.column}:${target.cell.row}`;
+  if (target.kind === "insert") return `insert:${target.pane.id}:${target.side}:${target.axis}`;
+  if (target.kind === "tab") return `tab:${target.pane.id}:${target.index}`;
+  return `${target.kind}:${target.pane.id}`;
+}
+
+function changesLayout(target: DropTarget | null): boolean {
+  return target?.kind === "insert" || target?.kind === "cell";
+}
+
+// 탭 끌기 - 칸 가장자리·빈자리 위에서는 새 칸이 들어갈 자리를 미리 열고 다른 칸이 비켜나는 모습을 보여 준다(safety 영상 벽 방식)
 function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
   if (event.button !== 0) return;
   activateTab(pane, tab);
@@ -1142,6 +1402,34 @@ function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
   const startY = event.clientY;
   let ghost: HTMLDivElement | null = null;
   let target: DropTarget | null = null;
+  let targetKey = "";
+  let changedAt = 0;
+  const placeholder = document.createElement("div");
+  placeholder.className = "pane-placeholder";
+  placeholder.textContent = "여기에 새 칸";
+
+  const showPreview = (next: DropTarget | null) => {
+    let columns: number | null = state.layout.mode === "custom" ? state.layout.customColumns : null;
+    let spans = state.layout.spans.map((span) => ({ ...span }));
+    const elements = state.panes.map((candidate) => candidate.element);
+    if (next?.kind === "insert") {
+      const plan = planInsert(next.pane, next.side, next.axis);
+      elements.splice(plan.index, 0, placeholder);
+      spans = plan.spans;
+      spans.splice(plan.index, 0, plan.newSpan);
+      columns = plan.columns;
+    } else if (next?.kind === "cell") {
+      elements.push(placeholder);
+      spans.push({ columns: 1, rows: 1, pin: next.cell });
+    } else {
+      if (!placeholder.isConnected) return;
+      placeholder.remove();
+      animateGrid(() => applyGrid());
+      return;
+    }
+    if (!placeholder.isConnected) cellLayer.append(placeholder);
+    animateGrid(() => applyGrid({ elements, spans, custom: true, columns }));
+  };
 
   const onMove = (moveEvent: PointerEvent) => {
     if (!ghost) {
@@ -1154,32 +1442,128 @@ function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
     }
     ghost.style.left = `${moveEvent.clientX + 12}px`;
     ghost.style.top = `${moveEvent.clientY + 8}px`;
+    let next = findDropTarget(moveEvent.clientX, moveEvent.clientY, pane);
+    if (next === undefined) return;
+    if (next && changesLayout(next) && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < LAYOUT_PREVIEW_MIN_DRAG_PX) {
+      next = next.kind === "insert" ? { kind: "pane", pane: next.pane } : null;
+    }
+    const key = dropTargetKey(next);
+    if (key === targetKey) return;
+    // 미리보기로 칸이 움직인 직후에는 포인터 아래가 바뀌어 판정이 오가므로 잠깐 기다린다
+    const now = performance.now();
+    if ((changesLayout(next) || changesLayout(target)) && now - changedAt < PREVIEW_SETTLE_MS) return;
+    target = next;
+    targetKey = key;
+    changedAt = now;
     clearDropMarkers();
-    target = findDropTarget(moveEvent.clientX, moveEvent.clientY);
-    if (!target) return;
-    if (target.kind === "tab") target.marker.classList.add(target.side === "before" ? "drop-before" : "drop-after");
-    else if (target.kind === "end") target.pane.tabbar.classList.add("drop-end");
-    else showDropZone(target.pane, target.kind === "split" ? target.side : null);
+    if (target?.kind === "tab") target.marker.classList.add(target.side === "before" ? "drop-before" : "drop-after");
+    else if (target?.kind === "end") target.pane.tabbar.classList.add("drop-end");
+    else if (target?.kind === "pane") showDropZone(target.pane, null);
+    showPreview(target);
   };
 
   const onUp = () => {
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
     clearDropMarkers();
+    const hadPreview = placeholder.isConnected;
+    placeholder.remove();
     if (!ghost) return;
     ghost.remove();
     endLayoutEdit();
     const from = paneOfTab(tab);
-    if (!target || !from) return;
-    if (target.kind === "tab") moveTab(tab, from, target.pane, target.index);
-    else if (target.kind === "end" || target.kind === "pane") {
-      if (target.pane !== from) moveTab(tab, from, target.pane, target.pane.tabs.length);
-      else if (target.kind === "end") moveTab(tab, from, from, from.tabs.length);
-    } else if (target.kind === "split") {
-      if (from === target.pane && from.tabs.length === 1) return;
-      const newPane = addPane(target.pane, target.side);
+    const dropped = target as DropTarget | null;
+    if (!dropped || !from) {
+      if (hadPreview) applyGrid();
+      return;
+    }
+    if (dropped.kind === "tab") moveTab(tab, from, dropped.pane, dropped.index);
+    else if (dropped.kind === "end" || dropped.kind === "pane") {
+      if (dropped.pane !== from) moveTab(tab, from, dropped.pane, dropped.pane.tabs.length);
+      else if (dropped.kind === "end") moveTab(tab, from, from, from.tabs.length);
+    } else if (dropped.kind === "insert") {
+      const newPane =
+        from === dropped.pane && from.tabs.length === 1 ? null : insertPaneNextTo(dropped.pane, dropped.side, dropped.axis);
+      if (newPane) moveTab(tab, from, newPane, 0);
+    } else if (dropped.kind === "cell") {
+      const newPane = addPaneAtCell(dropped.cell);
       if (newPane) moveTab(tab, from, newPane, 0);
     }
+    applyGrid();
+  };
+  window.addEventListener("pointermove", onMove);
+  window.addEventListener("pointerup", onUp);
+}
+
+// 칸 순서 끌기 - 다른 칸 위에 오면 그 자리로 옮겨 그리고 다른 칸은 비켜난다. 빈자리 위면 그 자리에 고정해 미리 그린다.
+// 방금 자리를 바꾼 칸 위에서는 포인터가 벗어날 때까지 다시 바꾸지 않는다(크기가 다른 칸끼리 번갈아 튕기지 않게). safety 영상 벽과 같은 규칙
+function startPaneDrag(event: PointerEvent, pane: Pane): void {
+  if (event.button !== 0 || state.layout.locked || state.panes.length < 2) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const startX = event.clientX;
+  const startY = event.clientY;
+  const custom = state.layout.mode === "custom";
+  const originalSpans = new Map(state.panes.map((candidate, index) => [candidate, { ...state.layout.spans[index] }]));
+  let dragging = false;
+  let order = [...state.panes];
+  let pin: CellPosition | undefined;
+  let lastSwapped: Pane | null = null;
+
+  const render = () => {
+    const spans = order.map((candidate) => {
+      const span = { ...originalSpans.get(candidate)! };
+      if (candidate === pane && pin) span.pin = pin;
+      return span;
+    });
+    animateGrid(() => applyGrid({ elements: order.map((candidate) => candidate.element), spans, custom }));
+  };
+
+  const onMove = (moveEvent: PointerEvent) => {
+    if (!dragging) {
+      if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < DRAG_THRESHOLD) return;
+      dragging = true;
+      beginLayoutEdit();
+      pane.element.classList.add("pane-dragging");
+    }
+    const element = document.elementFromPoint(moveEvent.clientX, moveEvent.clientY);
+    const cellElement = element?.closest<HTMLElement>(".empty-cell");
+    if (cellElement && custom) {
+      const cell = { column: Number(cellElement.dataset.column), row: Number(cellElement.dataset.row) };
+      if (pin?.column === cell.column && pin.row === cell.row) return;
+      pin = cell;
+      order = [...state.panes];
+      lastSwapped = null;
+      render();
+      return;
+    }
+    const over = paneFromElement(element);
+    if (!over || over === pane) {
+      lastSwapped = null;
+      return;
+    }
+    if (over === lastSwapped) return;
+    lastSwapped = over;
+    pin = undefined;
+    order = moveItemTo(order, pane, over);
+    render();
+  };
+
+  const onUp = () => {
+    window.removeEventListener("pointermove", onMove);
+    window.removeEventListener("pointerup", onUp);
+    pane.element.classList.remove("pane-dragging");
+    if (!dragging) return;
+    endLayoutEdit();
+    const spans = order.map((candidate) => ({ ...originalSpans.get(candidate)! }));
+    const moved = spans[order.indexOf(pane)];
+    if (pin) moved.pin = pin;
+    else if (order.some((candidate, index) => candidate !== state.panes[index])) delete moved.pin;
+    state.panes.splice(0, state.panes.length, ...order);
+    state.layout.spans = spans;
+    layoutPanes();
+    setActivePane(pane);
+    scheduleSave();
   };
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
@@ -1423,6 +1807,7 @@ function reloadActive(): void {
 }
 
 function scheduleReload(path: string): void {
+  if (!settings.autoReload) return;
   window.clearTimeout(reloadTimers.get(path));
   reloadTimers.set(
     path,
@@ -1450,13 +1835,13 @@ function saveSession(): void {
       active: pane.tabs.findIndex((tab) => tab.id === pane.activeTabId),
     })),
   };
-  localStorage.setItem(STORAGE.session, JSON.stringify(session));
+  localStorage.setItem(SESSION_KEY, JSON.stringify(session));
 }
 
 async function restoreSession(): Promise<void> {
   let session: Session;
   try {
-    session = JSON.parse(localStorage.getItem(STORAGE.session) ?? "null");
+    session = JSON.parse(localStorage.getItem(SESSION_KEY) ?? "null");
   } catch {
     return;
   }
@@ -1488,6 +1873,9 @@ async function restoreSession(): Promise<void> {
 
 const MENU_ACTIONS: Record<string, () => void> = {
   open: () => void showOpenDialog(),
+  "new-window": () => void openNewWindow([]),
+  settings: () => showSettings(),
+  "move-tab-new-window": moveActiveTabToNewWindow,
   "open-folder": () => void showFolderDialog(),
   "quick-open": showQuickOpen,
   "close-folder": () => sidebar.close(),
@@ -1534,6 +1922,9 @@ interface KeyBinding {
 // 키 위치(event.code)로 판별한다 - 한글 입력 상태에서는 ⌘F 의 event.key 가 "ㄹ" 로 들어온다
 const KEY_BINDINGS: KeyBinding[] = [
   { code: "KeyO", action: "open" },
+  { code: "Comma", action: "settings" },
+  { code: "KeyN", action: "new-window" },
+  { code: "KeyN", shift: true, action: "move-tab-new-window" },
   { code: "KeyO", alt: true, action: "open-folder" },
   { code: "KeyP", action: "quick-open" },
   { code: "KeyB", action: "toggle-sidebar" },
@@ -1609,18 +2000,252 @@ darkQuery.addEventListener("change", () => {
   if (state.themeMode === "auto") applyTheme(true);
 });
 
+const TITLEBAR_ICONS = {
+  sidebar:
+    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>',
+  quickOpen:
+    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5l3.5 3.5"/></svg>',
+  layout:
+    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M8 2.5v11M1.5 8h6.5"/></svg>',
+  settings:
+    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.3"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M3.6 12.4l1.1-1.1M11.3 4.7l1.1-1.1"/><circle cx="8" cy="8" r="4.6"/></svg>',
+  newWindow:
+    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="4.5" width="10" height="9" rx="1.5"/><path d="M4.5 4.5v-2h10v9h-3"/></svg>',
+};
+
+// 전역 기능(사이드바·빠른 열기·배치·새 창)은 칸마다가 아니라 창 맨 위 도구 줄에 둔다
+function renderTitlebarActions(): void {
+  const actions = document.getElementById("titlebar-actions") as HTMLDivElement;
+  const items: [string, string, string, () => void][] = [
+    ["titlebar-sidebar", TITLEBAR_ICONS.sidebar, `사이드바 보기/숨기기 (${formatKeys("Mod+B")})`, () => sidebar.toggle()],
+    ["titlebar-quick-open", TITLEBAR_ICONS.quickOpen, `빠른 열기 (${formatKeys("Mod+P")})`, showQuickOpen],
+    ["titlebar-layout", TITLEBAR_ICONS.layout, `배치 고르기·사용자 지정·잠금 (${formatKeys("Mod+Alt+L")})`, () => toggleLayoutPicker()],
+    ["titlebar-new-window", TITLEBAR_ICONS.newWindow, `새 창 (${formatKeys("Mod+N")})`, () => void openNewWindow([])],
+    ["titlebar-settings", TITLEBAR_ICONS.settings, `설정 (${formatKeys("Mod+,")})`, () => showSettings()],
+  ];
+  actions.replaceChildren(
+    ...items.map(([id, icon, tip, action]) => {
+      const button = document.createElement("button");
+      button.id = id;
+      button.innerHTML = icon;
+      button.dataset.tip = tip;
+      button.setAttribute("aria-label", tip.replace(/\s*\(.*\)$/, ""));
+      button.addEventListener("click", action);
+      return button;
+    }),
+  );
+}
+
+/* ---------- 설정 ---------- */
+
+function applyDocumentSettings(): void {
+  const style = document.documentElement.style;
+  style.setProperty("--doc-max-width", DOC_WIDTHS[settings.docWidth].css);
+  style.setProperty("--doc-font-family", DOC_FONTS[settings.docFont].css);
+  style.setProperty("--code-white-space", settings.codeWrap ? "pre-wrap" : "pre");
+}
+
+function applySettingsChange(previous: Settings): void {
+  applyDocumentSettings();
+  if (previous.mermaid !== settings.mermaid) {
+    for (const tab of allTabs()) if (tab.source !== null) void paint(tab, tab.source, true);
+  }
+  if (previous.showHidden !== settings.showHidden || previous.ignoredFolders !== settings.ignoredFolders) void sidebar.refresh();
+  else if (previous.hideMdExtension !== settings.hideMdExtension) sidebar.render();
+}
+
+function updateSetting<K extends keyof Settings>(key: K, value: Settings[K]): void {
+  const previous = settings;
+  settings = { ...settings, [key]: value };
+  saveSettings(settings);
+  applySettingsChange(previous);
+}
+
+// 스위치 줄만 줄 전체를 눌러 켜고 끈다(버튼이 든 줄을 label 로 감싸면 설명 글자만 눌러도 버튼이 눌린다)
+function settingRow(title: string, description: string, control: HTMLElement): HTMLElement {
+  const row = document.createElement(control instanceof HTMLInputElement && control.type === "checkbox" ? "label" : "div");
+  row.className = "setting-row";
+  const text = document.createElement("div");
+  text.className = "setting-text";
+  const titleElement = document.createElement("div");
+  titleElement.className = "setting-title";
+  titleElement.textContent = title;
+  text.append(titleElement);
+  if (description) {
+    const descriptionElement = document.createElement("div");
+    descriptionElement.className = "setting-description";
+    descriptionElement.textContent = description;
+    text.append(descriptionElement);
+  }
+  row.append(text, control);
+  return row;
+}
+
+function toggleControl(checked: boolean, onChange: (checked: boolean) => void): HTMLElement {
+  const input = document.createElement("input");
+  input.type = "checkbox";
+  input.className = "switch";
+  input.checked = checked;
+  input.addEventListener("change", () => onChange(input.checked));
+  return input;
+}
+
+function selectControl<T extends string>(options: [T, string][], value: T, onChange: (value: T) => void): HTMLElement {
+  const select = document.createElement("select");
+  select.className = "setting-select";
+  for (const [optionValue, label] of options) select.append(new Option(label, optionValue, false, optionValue === value));
+  select.addEventListener("change", () => onChange(select.value as T));
+  return select;
+}
+
+const SETTINGS_SECTIONS = [
+  ["general", "일반"],
+  ["view", "보기"],
+  ["folder", "폴더"],
+  ["about", "정보"],
+] as const;
+type SettingsSection = (typeof SETTINGS_SECTIONS)[number][0];
+
+function settingsSection(section: SettingsSection): HTMLElement[] {
+  if (section === "general") {
+    return [
+      settingRow("시작할 때 지난 탭·배치 복원", "앱을 다시 켜면 첫 창에 열어 두었던 탭과 칸 배치를 되살립니다", toggleControl(settings.restoreSession, (checked) => updateSetting("restoreSession", checked))),
+      settingRow("파일이 바뀌면 자동으로 다시 읽기", "다른 편집기에서 저장하면 스크롤 위치를 지킨 채 다시 그립니다", toggleControl(settings.autoReload, (checked) => updateSetting("autoReload", checked))),
+    ];
+  }
+  if (section === "view") {
+    return [
+      settingRow("테마", "", selectControl(THEME_ORDER.map((mode) => [mode, THEME_LABELS[mode]] as [ThemeMode, string]), state.themeMode, (mode) => setThemeMode(mode))),
+      settingRow(
+        "글자 크기",
+        `${formatKeys("Mod+= / Mod+- / Mod+0")} 으로도 바꿀 수 있습니다`,
+        selectControl(
+          ZOOM_STEPS.map((zoom, index) => [String(index), `${Math.round(zoom * 100)}%`] as [string, string]),
+          String(state.zoomIndex),
+          (index) => {
+            state.zoomIndex = Number(index);
+            applyZoom(false);
+          },
+        ),
+      ),
+      settingRow("본문 폭", "문서 본문의 최대 너비", selectControl(Object.entries(DOC_WIDTHS).map(([key, width]) => [key as DocWidth, width.label] as [DocWidth, string]), settings.docWidth, (width) => updateSetting("docWidth", width))),
+      settingRow("본문 글꼴", "", selectControl(Object.entries(DOC_FONTS).map(([key, font]) => [key as DocFont, font.label] as [DocFont, string]), settings.docFont, (font) => updateSetting("docFont", font))),
+      settingRow("코드 블록 줄바꿈", "켜면 긴 코드 줄을 가로 스크롤 대신 다음 줄로 넘깁니다", toggleControl(settings.codeWrap, (checked) => updateSetting("codeWrap", checked))),
+      settingRow("Mermaid 다이어그램 그리기", "끄면 다이어그램 대신 원문 코드를 보여 줍니다", toggleControl(settings.mermaid, (checked) => updateSetting("mermaid", checked))),
+    ];
+  }
+  if (section === "folder") {
+    const ignored = document.createElement("input");
+    ignored.className = "setting-input";
+    ignored.value = settings.ignoredFolders;
+    ignored.placeholder = "node_modules, dist";
+    ignored.addEventListener("change", () => updateSetting("ignoredFolders", ignored.value));
+    return [
+      settingRow("숨김 폴더·파일 보이기", "점(.)으로 시작하는 폴더·파일(.obsidian 등)도 트리에 보입니다", toggleControl(settings.showHidden, (checked) => updateSetting("showHidden", checked))),
+      settingRow("트리에서 뺄 폴더", "쉼표로 구분, 이름이 정확히 같은 폴더를 뺍니다", ignored),
+      settingRow(".md 확장자 숨기기", "트리에 파일 이름만 보입니다", toggleControl(settings.hideMdExtension, (checked) => updateSetting("hideMdExtension", checked))),
+    ];
+  }
+  const about = document.createElement("div");
+  about.className = "setting-about";
+  about.textContent = APP_NAME;
+  void Promise.all([getName(), getVersion()]).then(([name, version]) => (about.textContent = `${name} ${version}`));
+  const shortcutsButton = document.createElement("button");
+  shortcutsButton.className = "setting-button";
+  shortcutsButton.textContent = "단축키 보기";
+  shortcutsButton.addEventListener("click", showShortcuts);
+  const licensesButton = document.createElement("button");
+  licensesButton.className = "setting-button";
+  licensesButton.textContent = "열기";
+  licensesButton.addEventListener("click", () => {
+    closeOverlay();
+    void resolveResource("THIRD_PARTY_LICENSES.md")
+      .then((path) => openFile(path))
+      .catch((error) => showToast(`라이선스 고지문을 열지 못했습니다: ${error}`));
+  });
+  const resetButton = document.createElement("button");
+  resetButton.className = "setting-button danger";
+  resetButton.textContent = "초기화";
+  resetButton.addEventListener("click", () => void resetAppData());
+  return [
+    settingRow("버전", "", about),
+    settingRow("단축키", `${formatKeys("Mod+/")} 로도 볼 수 있습니다`, shortcutsButton),
+    settingRow("오픈소스 라이선스", "앱에 포함된 라이브러리의 저작권·라이선스 고지를 탭으로 엽니다", licensesButton),
+    settingRow("앱 데이터 초기화", "설정·세션(열린 탭·배치)·최근 폴더를 모두 지우고 처음 상태로 다시 엽니다. 파일은 건드리지 않습니다", resetButton),
+  ];
+}
+
+async function resetAppData(): Promise<void> {
+  const confirmed = await ask("설정, 열린 탭·배치, 최근 폴더를 모두 지웁니다. 파일은 지우지 않습니다.", {
+    title: "앱 데이터 초기화",
+    kind: "warning",
+    okLabel: "초기화",
+    cancelLabel: "취소",
+  });
+  if (!confirmed) return;
+  window.removeEventListener("beforeunload", saveSession);
+  for (const key of Object.keys(localStorage)) if (key.startsWith(STORAGE_PREFIX)) localStorage.removeItem(key);
+  location.reload();
+}
+
+function showSettings(section: SettingsSection = "general"): void {
+  const panel = document.createElement("div");
+  panel.className = "overlay-panel settings-panel";
+  const nav = document.createElement("nav");
+  nav.className = "settings-nav";
+  const content = document.createElement("div");
+  content.className = "settings-content";
+  const render = (current: SettingsSection) => {
+    nav.replaceChildren(
+      ...SETTINGS_SECTIONS.map(([key, label]) => {
+        const button = document.createElement("button");
+        button.textContent = label;
+        button.classList.toggle("active", key === current);
+        button.addEventListener("click", () => render(key));
+        return button;
+      }),
+    );
+    const heading = document.createElement("h2");
+    heading.textContent = SETTINGS_SECTIONS.find(([key]) => key === current)![1];
+    content.replaceChildren(heading, ...settingsSection(current));
+  };
+  render(section);
+  panel.append(nav, content);
+  openOverlay(panel);
+}
+
+// 다른 창에서 바꾼 설정·테마·확대를 이 창에도 바로 반영한다
+onSettingsChangedElsewhere((next) => {
+  const previous = settings;
+  settings = next;
+  applySettingsChange(previous);
+});
+window.addEventListener("storage", (event) => {
+  if (event.key === STORAGE.theme) {
+    state.themeMode = readThemeMode();
+    applyTheme(true);
+  } else if (event.key === STORAGE.zoom) {
+    state.zoomIndex = readZoomIndex();
+    applyZoom(false);
+  }
+});
+
 async function start(): Promise<void> {
+  document.body.classList.toggle("platform-mac", IS_MAC);
+  applyDocumentSettings();
+  renderTitlebarActions();
   installTooltips();
   applyTheme(false);
   applyZoom(false);
   setActivePane(createPane());
   layoutPanes();
-  await restoreSession();
+  if (IS_MAIN_WINDOW && settings.restoreSession) await restoreSession();
 
-  await listen<OpenRequest>("open-request", (event) => void handleOpenRequest(event.payload));
-  await listen<string>("folder-changed", () => sidebar.scheduleRefresh());
-  await listen<string>("file-changed", (event) => scheduleReload(event.payload));
-  await listen<string>("menu", (event) => runAction(event.payload));
+  // 메뉴·열기 요청·폴더 변경은 이 창 앞으로 온 것만 받는다(다른 창으로 간 것까지 받지 않게 창 단위로 듣는다)
+  await currentWindow.listen<OpenRequest>("open-request", (event) => void handleOpenRequest(event.payload));
+  await currentWindow.listen<string>("folder-changed", () => sidebar.scheduleRefresh());
+  await currentWindow.listen<string>("file-changed", (event) => scheduleReload(event.payload));
+  await currentWindow.listen<string>("menu", (event) => runAction(event.payload));
   await getCurrentWebview().onDragDropEvent((event) => {
     if (event.payload.type !== "drop") return;
     const scale = window.devicePixelRatio || 1;
@@ -1630,7 +2255,7 @@ async function start(): Promise<void> {
   });
 
   const pending = await invoke<OpenRequest>("frontend_ready");
-  const lastFolder = sidebar.lastFolder;
+  const lastFolder = IS_MAIN_WINDOW ? sidebar.lastFolder : null;
   if (!pending.folder && lastFolder) {
     const restored = await invoke<OpenRequest>("classify_paths", { paths: [lastFolder] });
     if (restored.folder) await sidebar.open(restored.folder, false);

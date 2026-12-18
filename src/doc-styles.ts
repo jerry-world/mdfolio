@@ -16,10 +16,10 @@ export function scopeToShadow(css: string): string {
 
 const EXTRA_STYLES = `
 :host { display: block; background: var(--background-body); color: var(--text-main); }
-.doc { max-width: 860px; zoom: var(--doc-zoom, 1); padding: 8px 28px 80px; word-break: keep-all; overflow-wrap: anywhere; }
+.doc { max-width: var(--doc-max-width, 860px); font-family: var(--doc-font-family, inherit); zoom: var(--doc-zoom, 1); padding: 8px 28px 80px; word-break: keep-all; overflow-wrap: anywhere; }
 .doc img { max-width: 100%; }
 .doc table { display: block; overflow-x: auto; }
-.doc pre code { white-space: pre; }
+.doc pre code { white-space: var(--code-white-space, pre); }
 .doc pre.hljs { padding: 0; }
 .doc pre.hljs > code { display: block; padding: 10px; }
 .doc .task-list-item { list-style: none; }
@@ -31,6 +31,7 @@ const EXTRA_STYLES = `
 .doc table.front-matter th { white-space: nowrap; vertical-align: top; width: 1%; }
 .doc table.front-matter ul { margin: 0; padding-left: 1.2em; }
 .doc .mermaid-block { margin: 1.2em 0; text-align: center; overflow-x: auto; }
+.doc .mermaid-block.mermaid-source { text-align: left; }
 .doc .mermaid-block svg { max-width: 100%; height: auto; }
 .doc .mermaid-error { text-align: left; color: #d33; }
 .doc .callout { border-left: 4px solid var(--callout-color, #4a8bdc); background: color-mix(in srgb, var(--callout-color, #4a8bdc) 10%, transparent); border-radius: 6px; padding: 10px 14px; margin: 1.2em 0; }

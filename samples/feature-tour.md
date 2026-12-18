@@ -1,12 +1,12 @@
 ---
-title: MD Viewer 기능 둘러보기
+title: MDFolio 기능 둘러보기
 tags: [markdown, viewer]
 related:
   - "[[linked-note]]"
 date: 2026-12-17
 ---
 
-# MD Viewer 기능 둘러보기
+# MDFolio 기능 둘러보기
 
 이 문서는 뷰어가 지원하는 표기를 한 번에 확인하는 예시입니다. [아래 표](#표)로 바로 가기.
 
@@ -22,7 +22,7 @@ date: 2026-12-17
 
 ```rust
 fn main() {
-    println!("안녕, MD Viewer");
+    println!("안녕, MDFolio");
 }
 ```
 

@@ -1,0 +1,30 @@
+{
+  "bundle": {
+    "fileAssociations": [
+      {
+        "ext": [
+          "md",
+          "markdown",
+          "mdown",
+          "mkd"
+        ],
+        "name": "Markdown",
+        "description": "Markdown document",
+        "role": "Viewer",
+        "mimeType": "text/markdown",
+        "contentTypes": [
+          "net.daringfireball.markdown"
+        ]
+      },
+      {
+        "ext": [],
+        "name": "Folder",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "contentTypes": [
+          "public.folder"
+        ]
+      }
+    ]
+  }
+}

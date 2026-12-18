@@ -2,7 +2,7 @@
 
 가벼운 마크다운 뷰어. 여러 문서를 탭으로 열고, 화면을 나눠 나란히 본다. 본문 스타일은 [water.css](https://watercss.kognise.dev/)(라이트/다크).
 
-Tauri 2(Rust + 각 OS 내장 웹뷰)로 만들어 macOS·Windows·Linux 를 같은 코드로 지원한다. 지금은 macOS 판을 먼저 다듬는 중이다.
+Tauri 2(Rust + 각 OS 내장 웹뷰)로 만들어 macOS·Windows·Linux 를 같은 코드로 지원한다. macOS 판은 로컬에서, Windows·Linux 판은 버전 태그를 push 하면 GitHub Actions(.github/workflows/release.yml)가 빌드해 같은 Release 에 올린다.
 
 ## 기능
 

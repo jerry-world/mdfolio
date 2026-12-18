@@ -17,6 +17,8 @@ export interface FolderFile {
 interface SidebarCallbacks {
   openFile: (path: string, inOtherPane: boolean) => void;
   previewFile: (path: string) => void;
+  /** 트리 파일을 칸으로 끌기 시작 - 실제로 끌기 시작하면 onStart 를 부른다(뒤따르는 클릭을 무시하려고) */
+  startFileDrag: (event: PointerEvent, path: string, onStart: () => void) => void;
   activePath: () => string | undefined;
   chooseFolder: () => void;
   reload: () => void;
@@ -108,6 +110,8 @@ export class Sidebar {
   private previewTimer: number | undefined;
   /** 트리에서 키보드·클릭으로 고른 항목(파일·폴더 경로) */
   private selected: string | null = null;
+  /** 파일을 끌었다 같은 자리에 놓으면 클릭이 이어 오므로, 끌기가 시작됐으면 그 클릭은 무시한다 */
+  private suppressClick = false;
   private visible = readJson<boolean>(STORAGE.visible, true);
   private readonly folderSelect: HTMLSelectElement;
   private readonly filterInput: HTMLInputElement;
@@ -414,7 +418,16 @@ export class Sidebar {
       hintElement.textContent = hint;
       row.append(hintElement);
     }
+    row.addEventListener("pointerdown", (event) => {
+      this.suppressClick = false;
+      if (event.button !== 0 || (IS_MAC ? event.metaKey : event.ctrlKey)) return;
+      this.callbacks.startFileDrag(event, path, () => (this.suppressClick = true));
+    });
     row.addEventListener("click", (event) => {
+      if (this.suppressClick) {
+        this.suppressClick = false;
+        return;
+      }
       if (IS_MAC ? event.metaKey : event.ctrlKey) {
         this.callbacks.openFile(path, true);
         return;

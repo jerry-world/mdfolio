@@ -18,9 +18,12 @@ export const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
     title: "파일",
     items: [
       ["Mod+,", "설정"],
+      ["Mod+T", "새 탭(새 문서)"],
       ["Mod+N", "새 창"],
       ["Mod+Shift+N", "새 창으로 이동"],
       ["Mod+O", "파일 열기"],
+      ["Mod+S", "저장"],
+      ["Mod+E", "편집 / 읽기 전환"],
       ["Mod+Alt+O", "폴더 열기"],
       ["Mod+P", "빠른 열기"],
       ["Mod+W", "탭 닫기"],

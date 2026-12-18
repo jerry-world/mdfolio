@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -43,6 +43,8 @@ struct AppState {
     /** 창마다 연 폴더 감시(창 이름별) */
     folder_watchers: Mutex<HashMap<String, RecommendedWatcher>>,
     window_counter: AtomicUsize,
+    /** 저장하지 않은 편집이 있는 창(이름) - ⌘Q 로 끌 때 먼저 묻는다 */
+    dirty_windows: Mutex<HashSet<String>>,
 }
 
 const MAIN_WINDOW: &str = "main";
@@ -280,6 +282,48 @@ fn unwatch_folder(window: WebviewWindow, state: State<AppState>) {
     state.folder_watchers.lock().unwrap().remove(window.label());
 }
 
+// 편집 저장 - 같은 폴더의 임시 파일에 다 쓴 뒤 바꿔치기해 쓰는 도중 실패해도 원본이 깨지지 않게 한다. 원래 권한은 유지
+#[tauri::command]
+fn write_text(path: String, text: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    let directory = target.parent().ok_or("저장할 폴더를 알 수 없습니다")?;
+    let name = target.file_name().ok_or("파일 이름을 알 수 없습니다")?.to_string_lossy().into_owned();
+    let temporary = directory.join(format!(".{name}.mdfolio-save"));
+    fs::write(&temporary, text.as_bytes()).map_err(|error| error.to_string())?;
+    if let Ok(metadata) = fs::metadata(&target) {
+        let _ = fs::set_permissions(&temporary, metadata.permissions());
+    }
+    fs::rename(&temporary, &target).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        error.to_string()
+    })
+}
+
+#[tauri::command]
+fn set_window_dirty(window: WebviewWindow, state: State<AppState>, dirty: bool) {
+    let mut windows = state.dirty_windows.lock().unwrap();
+    if dirty {
+        windows.insert(window.label().to_string());
+    } else {
+        windows.remove(window.label());
+    }
+}
+
+// ⌘Q - 저장하지 않은 창이 있으면 그 창들에 닫기 확인을 띄우고(모두 닫히면 앱이 끝난다), 없으면 바로 끈다
+fn request_quit(app: &AppHandle) {
+    let dirty: Vec<String> = app.state::<AppState>().dirty_windows.lock().unwrap().iter().cloned().collect();
+    if dirty.is_empty() {
+        app.exit(0);
+        return;
+    }
+    for label in dirty {
+        if let Some(window) = app.get_webview_window(&label) {
+            focus_window(&window);
+            let _ = app.emit_to(label.as_str(), "confirm-close", ());
+        }
+    }
+}
+
 #[tauri::command]
 fn read_text(path: String) -> Result<String, String> {
     fs::read(&path)
@@ -439,10 +483,12 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let reveal_label = if cfg!(target_os = "macos") { "Finder에서 보기" } else { "폴더에서 보기" };
 
     let file_menu = SubmenuBuilder::new(app, "파일")
+        .item(&menu_item(app, "new-tab", "새 탭", Some("CmdOrCtrl+T"))?)
         .item(&menu_item(app, "new-window", "새 창", Some("CmdOrCtrl+N"))?)
         .item(&menu_item(app, "move-tab-new-window", "새 창으로 이동", Some("CmdOrCtrl+Shift+N"))?)
         .separator()
         .item(&menu_item(app, "open", "열기…", Some("CmdOrCtrl+O"))?)
+        .item(&menu_item(app, "save", "저장", Some("CmdOrCtrl+S"))?)
         .item(&menu_item(app, "open-folder", "폴더 열기…", Some("CmdOrCtrl+Alt+O"))?)
         .item(&menu_item(app, "quick-open", "빠른 열기…", Some("CmdOrCtrl+P"))?)
         .item(&menu_item(app, "close-folder", "폴더 닫기", None)?)
@@ -483,6 +529,8 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .build()?;
 
     let view_menu = SubmenuBuilder::new(app, "보기")
+        .item(&menu_item(app, "toggle-edit", "편집 모드", Some("CmdOrCtrl+E"))?)
+        .separator()
         .item(&menu_item(app, "toggle-sidebar", "사이드바", Some("CmdOrCtrl+B"))?)
         .item(&menu_item(app, "focus-tree", "폴더 트리로 이동", Some("CmdOrCtrl+F1"))?)
         .item(&menu_item(app, "reveal-in-sidebar", "사이드바에서 현재 파일 표시", Some("CmdOrCtrl+Shift+E"))?)
@@ -528,7 +576,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
                 .item(&PredefinedMenuItem::hide_others(app, Some("기타 가리기"))?)
                 .item(&PredefinedMenuItem::show_all(app, Some("모두 보기"))?)
                 .separator()
-                .item(&PredefinedMenuItem::quit(app, Some("MDFolio 종료"))?)
+                .item(&menu_item(app, "quit", "MDFolio 종료", Some("CmdOrCtrl+Q"))?)
                 .build()?,
         );
     }
@@ -570,11 +618,16 @@ pub fn run() {
             watcher: Mutex::new(None),
             folder_watchers: Mutex::new(HashMap::new()),
             window_counter: AtomicUsize::new(0),
+            dirty_windows: Mutex::new(HashSet::new()),
         })
         .setup(|app| {
             let handle = app.handle().clone();
             app.set_menu(build_menu(&handle)?)?;
             app.on_menu_event(|app, event| {
+                if event.id().0 == "quit" {
+                    request_quit(app);
+                    return;
+                }
                 if let Some(window) = target_window(app) {
                     let _ = app.emit_to(window.label(), "menu", event.id().0.clone());
                 }
@@ -586,6 +639,7 @@ pub fn run() {
             if let tauri::WindowEvent::Destroyed = event {
                 let state = window.app_handle().state::<AppState>();
                 state.folder_watchers.lock().unwrap().remove(window.label());
+                state.dirty_windows.lock().unwrap().remove(window.label());
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -601,7 +655,9 @@ pub fn run() {
             unwatch_folder,
             new_window,
             default_app_status,
-            make_default_app
+            make_default_app,
+            write_text,
+            set_window_dirty
         ])
         .build(tauri::generate_context!())
         .expect("MDFolio 를 시작하지 못했습니다");
@@ -639,6 +695,16 @@ mod tests {
         let top = resolve_wikilink(from.clone(), "top".into()).unwrap();
         assert!(top.ends_with("top.md"));
         assert!(resolve_wikilink(from, "missing".into()).is_none());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn write_text_replaces_content_and_leaves_no_temporary_file() {
+        let root = temporary_tree("write");
+        let file = root.join("top.md");
+        write_text(file.to_string_lossy().into_owned(), "# 바뀐 내용\n".into()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "# 바뀐 내용\n");
+        assert!(!root.join(".top.md.mdfolio-save").exists());
         let _ = fs::remove_dir_all(root);
     }
 

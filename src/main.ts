@@ -4,10 +4,11 @@ import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { getName, getVersion } from "@tauri-apps/api/app";
 import { resolveResource } from "@tauri-apps/api/path";
-import { ask, open as openDialog } from "@tauri-apps/plugin-dialog";
+import { ask, message, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./styles.css";
-import { applyDocumentTheme, documentStyleSheet, type ResolvedTheme } from "./doc-styles";
+import { applyDocumentTheme, DOC_THEMES, type DocTheme, documentStyleSheet, isDocTheme, type ResolvedTheme } from "./doc-styles";
+import { createMarkdownEditor, type MarkdownEditor } from "./editor";
 import { Finder, type FindResult } from "./find";
 import { basename, dirname, isExternalUrl, isMarkdownPath, resolvePath } from "./paths";
 import { renderMarkdown, renderMermaid, showMermaidSource, slugify, upgradeCallouts } from "./render";
@@ -61,6 +62,14 @@ interface Tab {
   scrollTop: number;
   /** 미리보기 탭(IntelliJ 방식) - 칸마다 하나, 다른 파일을 미리보면 이 탭을 바꿔 끼운다. Enter·더블클릭으로 고정 */
   preview: boolean;
+  /** 기본은 읽기, 칸 오른쪽 위 편집 버튼(⌘E)으로 바꾼다 */
+  mode: "read" | "edit";
+  editor: MarkdownEditor | null;
+  editorHost: HTMLDivElement | null;
+  /** 디스크에 있는 내용(마지막으로 읽거나 저장한 것) - 편집기 내용과 다르면 저장 안 함(•) */
+  savedText: string | null;
+  /** ⌘T 로 만든 저장 전 새 문서 - 경로가 없어 감시·다시 읽기·세션 복원에서 뺀다. 처음 저장할 때 위치를 묻는다 */
+  untitled: string | null;
 }
 
 interface Pane {
@@ -159,6 +168,7 @@ const titlebarTitle = document.getElementById("titlebar-title") as HTMLDivElemen
 const sidebar = new Sidebar(document.getElementById("sidebar") as HTMLElement, document.getElementById("sidebar-resizer") as HTMLElement, {
   openFile: (path, inOtherPane) => void openFile(path, { pane: inOtherPane ? otherPane() : activePane() }),
   previewFile: (path) => void openFile(path, { preview: true, focus: false }),
+  startFileDrag: (event, path, onStart) => startFileDrag(event, path, onStart),
   activePath: () => (state.panes.length ? activeTab()?.path : undefined),
   chooseFolder: () => void showFolderDialog(),
   reload: () => reloadActive(),
@@ -236,7 +246,8 @@ function resolvedTheme(): ResolvedTheme {
 function applyTheme(repaint: boolean): void {
   const theme = resolvedTheme();
   document.documentElement.dataset.theme = theme;
-  applyDocumentTheme(theme);
+  applyDocumentTheme(theme, settings.docTheme as DocTheme);
+  for (const tab of allTabs()) tab.editor?.setDark(theme === "dark");
   if (!repaint) return;
   for (const tab of allTabs()) {
     if (tab.source !== null && tab.doc.querySelector(".mermaid-block")) void paint(tab, tab.source, true);
@@ -304,8 +315,19 @@ async function paint(tab: Tab, text: string, keepScroll: boolean): Promise<void>
 }
 
 async function loadTab(tab: Tab, keepScroll: boolean): Promise<void> {
+  if (tab.untitled) return;
   try {
     const text = await invoke<string>("read_text", { path: tab.path });
+    if (tab.editor) {
+      // 편집하다 저장하지 않은 내용은 바깥 변경으로 덮어쓰지 않는다
+      if (isDirty(tab)) {
+        if (text !== tab.savedText) showToast(`다른 곳에서 바뀜: ${basename(tab.path)}`);
+        return;
+      }
+      tab.savedText = text;
+      tab.editor.setText(text);
+    }
+    tab.savedText = text;
     await paint(tab, text, keepScroll);
   } catch (error) {
     tab.source = null;
@@ -356,7 +378,7 @@ function handleDocumentClick(tab: Tab, event: MouseEvent): void {
 
 /* ---------- 탭 ---------- */
 
-function createTab(path: string): Tab {
+function createTab(path: string, untitled: string | null = null): Tab {
   const host = document.createElement("div");
   host.className = "doc-host";
   host.tabIndex = -1;
@@ -364,9 +386,9 @@ function createTab(path: string): Tab {
   const root = host.attachShadow({ mode: "open" });
   root.adoptedStyleSheets = [documentStyleSheet()];
   const doc = document.createElement("div");
-  doc.className = "doc";
+  doc.className = "doc markdown-body";
   root.append(doc);
-  const tab: Tab = { id: nextId++, path, host, root, doc, source: null, scrollTop: 0, preview: false };
+  const tab: Tab = { id: nextId++, path, host, root, doc, source: null, scrollTop: 0, preview: false, mode: "read", editor: null, editorHost: null, savedText: null, untitled };
   doc.addEventListener("click", (event) => handleDocumentClick(tab, event));
   host.addEventListener(
     "scroll",
@@ -377,8 +399,12 @@ function createTab(path: string): Tab {
     },
     { passive: true },
   );
-  void invoke("watch_file", { path }).catch(() => undefined);
+  if (!untitled) void invoke("watch_file", { path }).catch(() => undefined);
   return tab;
+}
+
+function tabTitle(tab: Tab): string {
+  return tab.untitled ?? basename(tab.path);
 }
 
 function findOpenTab(path: string): Tab | undefined {
@@ -430,16 +456,19 @@ async function openFiles(paths: string[], pane?: Pane): Promise<void> {
 
 function activateTab(pane: Pane, tab: Tab, focus = true): void {
   const previous = activeTabOf(pane);
-  if (previous && previous !== tab) previous.host.hidden = true;
+  if (previous && previous !== tab) showTabView(previous, false);
   pane.activeTabId = tab.id;
-  tab.host.hidden = false;
+  showTabView(tab, true);
   tab.host.scrollTop = tab.scrollTop;
   setActivePane(pane);
   renderTabbar(pane);
   updateEmpty(pane);
   if (!pane.findbar.hidden) runFind(pane);
   else if (finder.isActiveOn(previous?.doc as HTMLElement)) finder.clear();
-  if (focus && document.activeElement !== pane.findInput) tab.host.focus({ preventScroll: true });
+  if (focus && document.activeElement !== pane.findInput) {
+    if (tab.mode === "edit" && tab.editor) tab.editor.focus();
+    else tab.host.focus({ preventScroll: true });
+  }
   scrollTabIntoView(pane, tab);
   scheduleSave();
 }
@@ -447,11 +476,13 @@ function activateTab(pane: Pane, tab: Tab, focus = true): void {
 function disposeTab(tab: Tab, remember: boolean): void {
   if (finder.isActiveOn(tab.doc)) finder.clear();
   tab.host.remove();
-  if (remember) {
+  tab.editor?.destroy();
+  tab.editorHost?.remove();
+  if (remember && !tab.untitled) {
     state.closed.push(tab.path);
     if (state.closed.length > MAX_CLOSED) state.closed.shift();
   }
-  if (!allTabs().some((candidate) => candidate.path === tab.path)) {
+  if (!tab.untitled && !allTabs().some((candidate) => candidate.path === tab.path)) {
     void invoke("unwatch_file", { path: tab.path }).catch(() => undefined);
   }
 }
@@ -479,7 +510,7 @@ function closeTab(pane: Pane, tab: Tab, remember = true): void {
 function closeActiveTab(): void {
   const pane = activePane();
   const tab = activeTabOf(pane);
-  if (tab) closeTab(pane, tab);
+  if (tab) void requestCloseTab(pane, tab);
   else if (state.panes.length > 1) removePane(pane, true);
   else void appWindow.close();
 }
@@ -530,29 +561,190 @@ function scrollTabIntoView(pane: Pane, tab: Tab): void {
   element?.scrollIntoView({ block: "nearest", inline: "nearest" });
 }
 
+/* ---------- 편집 모드 ---------- */
+
+const EDIT_ICON =
+  '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M11.2 2.3l2.5 2.5-8 8H3.2v-2.5z"/><path d="M9.6 3.9l2.5 2.5"/></svg>';
+const READ_ICON =
+  '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg>';
+let windowDirty = false;
+
+function isDirty(tab: Tab): boolean {
+  return tab.editor !== null && tab.editor.getText() !== (tab.savedText ?? "");
+}
+
+// 읽기면 문서, 편집이면 편집기를 보인다
+function showTabView(tab: Tab, visible: boolean): void {
+  const editing = tab.mode === "edit" && tab.editorHost !== null;
+  tab.host.hidden = !visible || editing;
+  if (tab.editorHost) tab.editorHost.hidden = !visible || !editing;
+}
+
+function attachTabTo(pane: Pane, tab: Tab): void {
+  pane.content.append(tab.host);
+  if (tab.editorHost) pane.content.append(tab.editorHost);
+}
+
+// 글자를 칠 때마다 탭 바 전체를 다시 그리지 않고 표시만 바꾼다. 창 단위 저장 안 함 여부는 바뀔 때만 Rust 에 알린다(⌘Q 확인용)
+function updateDirty(tab: Tab): void {
+  const pane = paneOfTab(tab);
+  pane?.tabbar.querySelector(`[data-tab-id="${tab.id}"]`)?.classList.toggle("changed", isDirty(tab));
+  if (pane && activeTabOf(activePane()) === tab) updateWindowTitle();
+  const anyDirty = allTabs().some(isDirty);
+  if (anyDirty !== windowDirty) {
+    windowDirty = anyDirty;
+    void invoke("set_window_dirty", { dirty: anyDirty }).catch(() => undefined);
+  }
+}
+
+function toggleEdit(): void {
+  const pane = activePane();
+  const tab = activeTabOf(pane);
+  if (!tab) return;
+  if (tab.mode === "read") enterEdit(pane, tab);
+  else leaveEdit(tab);
+  renderPaneActions(pane);
+}
+
+function enterEdit(pane: Pane, tab: Tab): void {
+  if (tab.savedText === null) {
+    showToast("열 수 없는 파일");
+    return;
+  }
+  makePermanent(pane, tab);
+  if (!tab.editor) {
+    const host = document.createElement("div");
+    host.className = "editor-host";
+    pane.content.append(host);
+    tab.editorHost = host;
+    tab.editor = createMarkdownEditor(host, tab.savedText, resolvedTheme() === "dark", () => updateDirty(tab));
+  }
+  if (finder.isActiveOn(tab.doc)) finder.clear();
+  pane.findbar.hidden = true;
+  tab.mode = "edit";
+  showTabView(tab, true);
+  tab.editor.focus();
+}
+
+// 읽기로 돌아오면 저장하지 않았어도 고친 내용 그대로 보여 준다
+function leaveEdit(tab: Tab): void {
+  tab.mode = "read";
+  const text = tab.editor?.getText() ?? tab.source ?? "";
+  showTabView(tab, true);
+  if (text !== tab.source) void paint(tab, text, true);
+  tab.host.focus({ preventScroll: true });
+}
+
+async function saveTab(target?: Tab): Promise<boolean> {
+  const tab = target ?? activeTab();
+  if (!tab?.editor) return true;
+  const text = tab.editor.getText();
+  if (tab.untitled) return saveUntitled(tab, text);
+  if (text === tab.savedText) return true;
+  try {
+    await invoke("write_text", { path: tab.path, text });
+    tab.savedText = text;
+    updateDirty(tab);
+    if (tab.mode === "read" && text !== tab.source) void paint(tab, text, true);
+    return true;
+  } catch (error) {
+    showToast(`저장 실패: ${error}`);
+    return false;
+  }
+}
+
+// 새 문서의 첫 저장 - 위치를 고르면 그 파일이 되고 감시를 시작한다(열린 폴더가 기본 위치)
+async function saveUntitled(tab: Tab, text: string): Promise<boolean> {
+  const base = sidebar.folder ?? (activeTabOf(activePane())?.untitled ? undefined : dirname(activeTab()?.path ?? ""));
+  const chosen = await saveDialog({
+    defaultPath: base ? `${base}/${tab.untitled}.md` : `${tab.untitled}.md`,
+    filters: [{ name: "Markdown", extensions: ["md", "markdown"] }],
+  });
+  if (!chosen) return false;
+  try {
+    await invoke("write_text", { path: chosen, text });
+  } catch (error) {
+    showToast(`저장 실패: ${error}`);
+    return false;
+  }
+  tab.path = chosen;
+  tab.untitled = null;
+  tab.savedText = text;
+  void invoke("watch_file", { path: chosen }).catch(() => undefined);
+  const pane = paneOfTab(tab);
+  if (pane) renderTabbar(pane);
+  updateDirty(tab);
+  updateWindowTitle();
+  scheduleSave();
+  return true;
+}
+
+let untitledCount = 0;
+
+// ⌘T - 지금 탭 바로 오른쪽에 빈 새 문서를 편집 모드로 연다
+function newUntitledTab(): void {
+  const pane = activePane();
+  untitledCount += 1;
+  const tab = createTab(`untitled:${untitledCount}`, untitledCount === 1 ? "제목 없음" : `제목 없음 ${untitledCount}`);
+  tab.savedText = "";
+  tab.source = "";
+  const activeIndex = pane.tabs.findIndex((candidate) => candidate.id === pane.activeTabId);
+  pane.tabs.splice(activeIndex >= 0 ? activeIndex + 1 : pane.tabs.length, 0, tab);
+  pane.content.append(tab.host);
+  activateTab(pane, tab);
+  enterEdit(pane, tab);
+  renderPaneActions(pane);
+}
+
+// 저장 안 한 탭이 있으면 저장 / 저장 안 함 / 취소를 묻는다. 닫아도 되면 true
+async function confirmDiscard(tabs: Tab[]): Promise<boolean> {
+  const dirty = tabs.filter(isDirty);
+  if (!dirty.length) return true;
+  const answer = await message(`${dirty.map(tabTitle).join(", ")}\n변경 사항을 저장할까요?`, {
+    title: APP_NAME,
+    kind: "warning",
+    buttons: { yes: "저장", no: "저장 안 함", cancel: "취소" },
+  });
+  if (answer === "Yes" || answer === "저장") {
+    for (const tab of dirty) if (!(await saveTab(tab))) return false;
+    return true;
+  }
+  if (answer === "No" || answer === "저장 안 함") {
+    for (const tab of dirty) tab.editor?.setText(tab.savedText ?? "");
+    return true;
+  }
+  return false;
+}
+
+async function requestCloseTab(pane: Pane, tab: Tab): Promise<void> {
+  if (await confirmDiscard([tab])) closeTab(pane, tab);
+  updateDirty(tab);
+}
+
 function renderTabbar(pane: Pane): void {
   const elements = pane.tabs.map((tab) => {
     const element = document.createElement("div");
-    element.className = `tab${tab.id === pane.activeTabId ? " active" : ""}${tab.preview ? " preview" : ""}`;
+    element.className = `tab${tab.id === pane.activeTabId ? " active" : ""}${tab.preview ? " preview" : ""}${isDirty(tab) ? " changed" : ""}`;
     element.addEventListener("dblclick", () => makePermanent(pane, tab));
     element.dataset.tabId = String(tab.id);
     element.title = tab.path;
     const label = document.createElement("span");
     label.className = "label";
-    label.textContent = basename(tab.path);
+    label.textContent = tabTitle(tab);
     const close = document.createElement("button");
     close.className = "close";
     close.textContent = "×";
     close.dataset.tip = `탭 닫기 (${formatKeys("Mod+W")})`;
     close.addEventListener("pointerdown", (event) => event.stopPropagation());
-    close.addEventListener("click", () => closeTab(pane, tab));
+    close.addEventListener("click", () => void requestCloseTab(pane, tab));
     element.addEventListener("auxclick", (event) => {
-      if (event.button === 1) closeTab(pane, tab);
+      if (event.button === 1) void requestCloseTab(pane, tab);
     });
     element.addEventListener("pointerdown", (event) => startTabDrag(event, pane, tab));
     element.append(label, close);
     return element;
   });
+  renderPaneActions(pane);
   const spacer = document.createElement("div");
   spacer.className = "tabbar-spacer";
   spacer.addEventListener("dblclick", () => void showOpenDialog());
@@ -565,7 +757,7 @@ function updateEmpty(pane: Pane): void {
 
 function updateWindowTitle(): void {
   const tab = activeTab();
-  const title = tab ? `${basename(tab.path)} - ${APP_NAME}` : APP_NAME;
+  const title = tab ? `${isDirty(tab) ? "• " : ""}${tabTitle(tab)} - ${APP_NAME}` : APP_NAME;
   void appWindow.setTitle(title);
   titlebarTitle.textContent = title;
   titlebarTitle.title = tab?.path ?? "";
@@ -1040,6 +1232,14 @@ const GRIP_ICON =
 function renderPaneActions(pane: Pane): void {
   const movable = state.panes.length > 1 && !state.layout.locked;
   const buttons: HTMLElement[] = [];
+  const current = activeTabOf(pane);
+  if (current) {
+    const editing = current.mode === "edit";
+    const toggle = paneActionButton(pane, editing ? READ_ICON : EDIT_ICON, `${editing ? "읽기" : "편집"} (${formatKeys("Mod+E")})`, () => toggleEdit());
+    toggle.classList.add("edit-toggle");
+    toggle.classList.toggle("on", editing);
+    buttons.push(toggle);
+  }
   if (movable) {
     const grip = document.createElement("button");
     grip.className = "pane-grip";
@@ -1173,9 +1373,9 @@ function transferTabs(from: Pane, to: Pane): void {
       disposeTab(tab, false);
       continue;
     }
-    tab.host.hidden = true;
+    showTabView(tab, false);
     to.tabs.push(tab);
-    to.content.append(tab.host);
+    attachTabTo(to, tab);
   }
   renderTabbar(to);
   updateEmpty(to);
@@ -1321,12 +1521,12 @@ function moveTab(tab: Tab, from: Pane, to: Pane, index: number, activate = true)
   from.tabs.splice(fromIndex, 1);
   if (from.activeTabId === tab.id) {
     from.activeTabId = null;
-    tab.host.hidden = true;
+    showTabView(tab, false);
     const next = from.tabs[fromIndex] ?? from.tabs[fromIndex - 1];
     if (next) activateTab(from, next);
   }
   to.tabs.splice(Math.min(index, to.tabs.length), 0, tab);
-  to.content.append(tab.host);
+  attachTabTo(to, tab);
   if (activate) activateTab(to, tab);
   else renderTabbar(to);
   renderTabbar(from);
@@ -1379,7 +1579,8 @@ function findDropTarget(x: number, y: number, source?: Pane): DropTarget | null 
     return { kind: "cell", cell: { column: Number(cellElement.dataset.column), row: Number(cellElement.dataset.row) }, marker: cellElement };
   }
   const pane = paneFromElement(element);
-  if (!pane) return null;
+  // 칸 사이 틈(미리보기로 칸이 움직이는 중이면 포인터가 자주 걸린다)은 놓을 곳 없음이 아니라 직전 판정을 유지한다
+  if (!pane) return panesElement.contains(element) ? undefined : null;
   const tabElement = element.closest<HTMLElement>(".tab");
   if (tabElement) {
     const tabIndex = pane.tabs.findIndex((tab) => String(tab.id) === tabElement.dataset.tabId);
@@ -1417,10 +1618,17 @@ function changesLayout(target: DropTarget | null): boolean {
   return target?.kind === "insert" || target?.kind === "cell";
 }
 
-// 탭 끌기 - 칸 가장자리·빈자리 위에서는 새 칸이 들어갈 자리를 미리 열고 다른 칸이 비켜나는 모습을 보여 준다(safety 영상 벽 방식)
-function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
-  if (event.button !== 0) return;
-  activateTab(pane, tab);
+interface DragToPanesOptions {
+  label: string;
+  /** 끄는 탭이 있던 칸(탭 하나뿐인 자기 칸의 가장자리는 판정하지 않는다) */
+  source?: Pane;
+  onStart?: () => void;
+  onDrop: (target: DropTarget) => void;
+}
+
+// 칸 위로 끌어 놓기(탭·트리 파일 공용) - 칸 가장자리·빈자리 위에서는 새 칸이 들어갈 자리를 미리 열고
+// 다른 칸이 비켜나는 모습을 보여 준다(safety 영상 벽 방식). 놓을 곳 판정·표시는 같고 놓았을 때 할 일만 다르다
+function dragToPanes(event: PointerEvent, options: DragToPanesOptions): void {
   const startX = event.clientX;
   const startY = event.clientY;
   let ghost: HTMLDivElement | null = null;
@@ -1459,13 +1667,14 @@ function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
       if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < DRAG_THRESHOLD) return;
       ghost = document.createElement("div");
       ghost.className = "drag-ghost";
-      ghost.textContent = basename(tab.path);
+      ghost.textContent = options.label;
       document.body.append(ghost);
       beginLayoutEdit();
+      options.onStart?.();
     }
     ghost.style.left = `${moveEvent.clientX + 12}px`;
     ghost.style.top = `${moveEvent.clientY + 8}px`;
-    let next = findDropTarget(moveEvent.clientX, moveEvent.clientY, pane);
+    let next = findDropTarget(moveEvent.clientX, moveEvent.clientY, options.source);
     if (next === undefined) return;
     if (next && changesLayout(next) && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < LAYOUT_PREVIEW_MIN_DRAG_PX) {
       next = next.kind === "insert" ? { kind: "pane", pane: next.pane } : null;
@@ -1494,28 +1703,53 @@ function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
     if (!ghost) return;
     ghost.remove();
     endLayoutEdit();
-    const from = paneOfTab(tab);
     const dropped = target as DropTarget | null;
-    if (!dropped || !from) {
-      if (hadPreview) applyGrid();
-      return;
-    }
-    if (dropped.kind === "tab") moveTab(tab, from, dropped.pane, dropped.index);
-    else if (dropped.kind === "end" || dropped.kind === "pane") {
-      if (dropped.pane !== from) moveTab(tab, from, dropped.pane, dropped.pane.tabs.length);
-      else if (dropped.kind === "end") moveTab(tab, from, from, from.tabs.length);
-    } else if (dropped.kind === "insert") {
-      const newPane =
-        from === dropped.pane && from.tabs.length === 1 ? null : insertPaneNextTo(dropped.pane, dropped.side, dropped.axis);
-      if (newPane) moveTab(tab, from, newPane, 0);
-    } else if (dropped.kind === "cell") {
-      const newPane = addPaneAtCell(dropped.cell);
-      if (newPane) moveTab(tab, from, newPane, 0);
-    }
-    applyGrid();
+    if (dropped) options.onDrop(dropped);
+    if (dropped || hadPreview) applyGrid();
   };
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
+}
+
+function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
+  if (event.button !== 0) return;
+  activateTab(pane, tab);
+  dragToPanes(event, {
+    label: tabTitle(tab),
+    source: pane,
+    onDrop: (dropped) => {
+      const from = paneOfTab(tab);
+      if (!from) return;
+      if (dropped.kind === "tab") moveTab(tab, from, dropped.pane, dropped.index);
+      else if (dropped.kind === "end" || dropped.kind === "pane") {
+        if (dropped.pane !== from) moveTab(tab, from, dropped.pane, dropped.pane.tabs.length);
+        else if (dropped.kind === "end") moveTab(tab, from, from, from.tabs.length);
+      } else if (dropped.kind === "insert") {
+        const newPane =
+          from === dropped.pane && from.tabs.length === 1 ? null : insertPaneNextTo(dropped.pane, dropped.side, dropped.axis);
+        if (newPane) moveTab(tab, from, newPane, 0);
+      } else if (dropped.kind === "cell") {
+        const newPane = addPaneAtCell(dropped.cell);
+        if (newPane) moveTab(tab, from, newPane, 0);
+      }
+    },
+  });
+}
+
+// 사이드바 트리의 파일을 칸으로 끌어 놓기 - 놓은 칸(탭 사이면 그 자리, 끝 띠면 새 칸, 빈자리면 그 자리)에 연다
+function startFileDrag(event: PointerEvent, path: string, onStart: () => void): void {
+  if (event.button !== 0) return;
+  dragToPanes(event, { label: basename(path), onStart, onDrop: (dropped) => void openFileAt(path, dropped) });
+}
+
+async function openFileAt(path: string, dropped: DropTarget): Promise<void> {
+  let pane: Pane | null = null;
+  if (dropped.kind === "tab" || dropped.kind === "end" || dropped.kind === "pane") pane = dropped.pane;
+  else if (dropped.kind === "insert") pane = insertPaneNextTo(dropped.pane, dropped.side, dropped.axis);
+  else if (dropped.kind === "cell") pane = addPaneAtCell(dropped.cell);
+  if (!pane) return;
+  const tab = await openFile(path, { pane });
+  if (dropped.kind === "tab" && paneOfTab(tab) === pane) moveTab(tab, pane, pane, dropped.index);
 }
 
 // 칸 순서 끌기 - 다른 칸 위에 오면 그 자리로 옮겨 그리고 다른 칸은 비켜난다. 빈자리 위면 그 자리에 고정해 미리 그린다.
@@ -1605,6 +1839,11 @@ function runFind(pane: Pane): void {
 }
 
 function openFind(): void {
+  const editing = activeTab();
+  if (editing?.mode === "edit" && editing.editor) {
+    editing.editor.openSearch();
+    return;
+  }
   const pane = activePane();
   pane.findbar.hidden = false;
   pane.findInput.focus();
@@ -1615,6 +1854,10 @@ function openFind(): void {
 function findStep(delta: number): void {
   const pane = activePane();
   const tab = activeTabOf(pane);
+  if (tab?.mode === "edit") {
+    openFind();
+    return;
+  }
   if (pane.findbar.hidden || !tab) {
     openFind();
     return;
@@ -1817,7 +2060,7 @@ function revealActive(): void {
 
 function copyActivePath(): void {
   const tab = activeTab();
-  if (!tab) return;
+  if (!tab || tab.untitled) return;
   void navigator.clipboard
     .writeText(tab.path)
     .then(() => showToast("경로 복사됨"))
@@ -1857,7 +2100,7 @@ function saveSession(): void {
     activePane: state.panes.indexOf(activePane()),
     // 미리보기 탭은 복원하지 않는다
     panes: state.panes.map((pane) => {
-      const kept = pane.tabs.filter((tab) => !tab.preview);
+      const kept = pane.tabs.filter((tab) => !tab.preview && !tab.untitled);
       return {
         tabs: kept.map((tab) => ({ path: tab.path, scrollTop: tab.scrollTop })),
         active: kept.findIndex((tab) => tab.id === pane.activeTabId),
@@ -1903,6 +2146,9 @@ async function restoreSession(): Promise<void> {
 const MENU_ACTIONS: Record<string, () => void> = {
   open: () => void showOpenDialog(),
   "new-window": () => void openNewWindow([]),
+  "new-tab": newUntitledTab,
+  save: () => void saveTab(),
+  "toggle-edit": () => toggleEdit(),
   settings: () => showSettings(),
   "move-tab-new-window": moveActiveTabToNewWindow,
   "open-folder": () => void showFolderDialog(),
@@ -1952,6 +2198,9 @@ interface KeyBinding {
 // 키 위치(event.code)로 판별한다 - 한글 입력 상태에서는 ⌘F 의 event.key 가 "ㄹ" 로 들어온다
 const KEY_BINDINGS: KeyBinding[] = [
   { code: "KeyO", action: "open" },
+  { code: "KeyT", action: "new-tab" },
+  { code: "KeyS", action: "save" },
+  { code: "KeyE", action: "toggle-edit" },
   { code: "Comma", action: "settings" },
   { code: "KeyN", action: "new-window" },
   { code: "KeyN", shift: true, action: "move-tab-new-window" },
@@ -2078,6 +2327,7 @@ function applyDocumentSettings(): void {
 
 function applySettingsChange(previous: Settings): void {
   applyDocumentSettings();
+  if (previous.docTheme !== settings.docTheme && isDocTheme(settings.docTheme)) applyTheme(false);
   if (previous.mermaid !== settings.mermaid) {
     for (const tab of allTabs()) if (tab.source !== null) void paint(tab, tab.source, true);
   }
@@ -2271,6 +2521,7 @@ function settingsPages(): PageSpec[] {
               options: ZOOM_STEPS.map((zoom, index) => [String(index), `${Math.round(zoom * 100)}%`]),
             },
             { kind: "select", key: "docFont", label: "본문 글꼴", options: Object.entries(DOC_FONTS).map(([key, font]) => [key, font.label]) },
+            { kind: "select", key: "docTheme", label: "문서 테마", options: Object.entries(DOC_THEMES).map(([key, theme]) => [key, theme.label]) },
           ],
         },
       ],
@@ -2574,6 +2825,11 @@ async function start(): Promise<void> {
   await currentWindow.listen<string>("folder-changed", () => sidebar.scheduleRefresh());
   await currentWindow.listen<string>("file-changed", (event) => scheduleReload(event.payload));
   await currentWindow.listen<string>("menu", (event) => runAction(event.payload));
+  // ⌘Q 로 끌 때 저장 안 한 창에 보내온다 - 창 닫기와 같은 확인을 거친다
+  await currentWindow.listen("confirm-close", () => void appWindow.close());
+  await currentWindow.onCloseRequested(async (event) => {
+    if (!(await confirmDiscard(allTabs()))) event.preventDefault();
+  });
   await getCurrentWebview().onDragDropEvent((event) => {
     if (event.payload.type !== "drop") return;
     const scale = window.devicePixelRatio || 1;

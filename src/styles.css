@@ -12,7 +12,6 @@
   --doc-bg: #ffffff;
   color-scheme: light;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Apple SD Gothic Neo", "Malgun Gothic", "Noto Sans KR", sans-serif;
-  font-size: 13px;
 }
 
 :root[data-theme="dark"] {
@@ -30,6 +29,7 @@
 }
 
 * { box-sizing: border-box; }
+body { font-size: 13px; }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--chrome-bg); color: var(--tab-active-text); }
 
 #titlebar { display: flex; align-items: center; height: 36px; padding: 0 8px 0 12px; background: var(--chrome-bg); border-bottom: 1px solid var(--chrome-border); user-select: none; -webkit-user-select: none; }
@@ -225,3 +225,7 @@ body.layout-editing .pane-actions .pane-grip { cursor: grabbing; }
 :root[data-theme="light"] .tree-row .folder-icon { color: #7a8aa3; }
 .tree-row .md-icon { color: #f05252; }
 .tree:focus .tree-row.selected .folder-icon, .tree:focus .tree-row.selected .md-icon { color: #fff; }
+.editor-host { position: absolute; inset: 0; overflow: hidden; background: var(--doc-bg); }
+.editor-host[hidden] { display: none; }
+.editor-host .cm-editor { height: 100%; }
+.pane-actions .edit-toggle.on { background: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--tab-active-text); }

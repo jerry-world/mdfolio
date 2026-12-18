@@ -16,6 +16,8 @@ export interface Settings {
   ignoredFolders: string;
   /** 폴더 트리에서 .md 확장자 숨기기 */
   hideMdExtension: boolean;
+  /** 문서 테마(water·github·simple·newcss·sakura·tufte) */
+  docTheme: string;
 }
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -28,7 +30,11 @@ export const DEFAULT_SETTINGS: Settings = {
   showHidden: false,
   ignoredFolders: "node_modules, target, dist, build, __pycache__",
   hideMdExtension: true,
+  docTheme: "water",
 };
+
+// doc-styles 의 DOC_THEMES 키와 같아야 한다(설정 검사는 CSS 를 불러오지 않고 하려고 이름만 둔다)
+export const DOC_THEME_IDS = ["water", "github", "simple", "newcss", "sakura", "tufte"];
 
 export const DOC_WIDTHS: Record<DocWidth, { label: string; css: string }> = {
   narrow: { label: "좁게 (720px)", css: "720px" },
@@ -63,6 +69,7 @@ export function loadSettings(): Settings {
     if (typeof value !== typeof DEFAULT_SETTINGS[key]) continue;
     if (key === "docWidth" && !(value as string in DOC_WIDTHS)) continue;
     if (key === "docFont" && !(value as string in DOC_FONTS)) continue;
+    if (key === "docTheme" && !DOC_THEME_IDS.includes(value as string)) continue;
     (settings as Record<string, unknown>)[key] = value;
   }
   return settings;

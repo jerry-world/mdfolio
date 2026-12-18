@@ -2098,6 +2098,67 @@ function selectControl<T extends string>(options: [T, string][], value: T, onCha
   return select;
 }
 
+interface DefaultAppStatus {
+  supported: boolean;
+  isDefault: boolean;
+  extensions: { extension: string; handler: string | null; isDefault: boolean }[];
+}
+
+function handlerLabel(handler: string | null): string {
+  if (!handler) return "지정 안 됨";
+  const known: Record<string, string> = {
+    "com.microsoft.vscode": "VS Code",
+    "com.apple.textedit": "텍스트 편집기",
+    "com.apple.dt.xcode": "Xcode",
+    "md.obsidian": "Obsidian",
+    "org.sbarex.qlmarkdown": "QLMarkdown",
+  };
+  return known[handler.toLowerCase()] ?? handler;
+}
+
+// 설정 > 일반의 기본 앱 줄 - 확장자별 지금 기본 앱을 보여 주고, 버튼 하나로 모두 MDFolio 로 바꾼다
+function defaultAppRow(): HTMLElement {
+  const control = document.createElement("div");
+  control.className = "default-app-control";
+  const row = settingRow("기본 앱", "불러오는 중…", control);
+  const description = row.querySelector(".setting-description") as HTMLElement;
+  const render = (status: DefaultAppStatus) => {
+    control.replaceChildren();
+    if (!status.supported) {
+      description.textContent = "이 OS 에서는 시스템 설정의 기본 앱 화면에서 .md 파일을 MDFolio 로 지정해 주세요";
+      return;
+    }
+    description.textContent = status.extensions.map((item) => `.${item.extension}: ${item.isDefault ? APP_NAME : handlerLabel(item.handler)}`).join(" · ");
+    if (status.isDefault) {
+      const done = document.createElement("span");
+      done.className = "default-app-done";
+      done.textContent = "기본 앱입니다 ✓";
+      control.append(done);
+      return;
+    }
+    const button = document.createElement("button");
+    button.className = "setting-button primary";
+    button.textContent = `${APP_NAME}로 지정`;
+    button.addEventListener("click", () => {
+      button.disabled = true;
+      void invoke<DefaultAppStatus>("make_default_app")
+        .then((next) => {
+          render(next);
+          showToast(next.isDefault ? `.md 파일을 이제 ${APP_NAME}로 엽니다` : "일부 확장자를 바꾸지 못했습니다");
+        })
+        .catch((error) => {
+          button.disabled = false;
+          showToast(String(error));
+        });
+    });
+    control.append(button);
+  };
+  void invoke<DefaultAppStatus>("default_app_status")
+    .then(render)
+    .catch((error) => (description.textContent = `확인하지 못했습니다: ${error}`));
+  return row;
+}
+
 const SETTINGS_SECTIONS = [
   ["general", "일반"],
   ["view", "보기"],
@@ -2109,6 +2170,7 @@ type SettingsSection = (typeof SETTINGS_SECTIONS)[number][0];
 function settingsSection(section: SettingsSection): HTMLElement[] {
   if (section === "general") {
     return [
+      defaultAppRow(),
       settingRow("시작할 때 지난 탭·배치 복원", "앱을 다시 켜면 첫 창에 열어 두었던 탭과 칸 배치를 되살립니다", toggleControl(settings.restoreSession, (checked) => updateSetting("restoreSession", checked))),
       settingRow("파일이 바뀌면 자동으로 다시 읽기", "다른 편집기에서 저장하면 스크롤 위치를 지킨 채 다시 그립니다", toggleControl(settings.autoReload, (checked) => updateSetting("autoReload", checked))),
     ];

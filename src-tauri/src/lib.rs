@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod default_app;
+
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemBuilder, PredefinedMenuItem, Submenu, SubmenuBuilder};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, Wry};
@@ -110,6 +112,16 @@ fn deliver(app: &AppHandle, request: OpenRequest) {
             queue.pending.folder = request.folder;
         }
     }
+}
+
+#[tauri::command]
+fn default_app_status(app: AppHandle) -> default_app::DefaultAppStatus {
+    default_app::status(&app.config().identifier)
+}
+
+#[tauri::command]
+fn make_default_app(app: AppHandle) -> Result<default_app::DefaultAppStatus, String> {
+    default_app::make_default(&app.config().identifier)
 }
 
 #[tauri::command]
@@ -586,7 +598,9 @@ pub fn run() {
             classify_paths,
             watch_folder,
             unwatch_folder,
-            new_window
+            new_window,
+            default_app_status,
+            make_default_app
         ])
         .build(tauri::generate_context!())
         .expect("MDFolio 를 시작하지 못했습니다");

@@ -1876,6 +1876,7 @@ dependencies = [
 name = "mdfolio"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
  "notify",
  "serde",
  "serde_json",

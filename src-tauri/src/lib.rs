@@ -309,6 +309,13 @@ fn set_window_dirty(window: WebviewWindow, state: State<AppState>, dirty: bool) 
     }
 }
 
+// 업데이트 후 다시 시작하기 전에, 이 창 말고 저장하지 않은 창이 있는지 본다
+#[tauri::command]
+fn other_dirty_windows(window: WebviewWindow, state: State<AppState>) -> usize {
+    let windows = state.dirty_windows.lock().unwrap();
+    windows.iter().filter(|label| label.as_str() != window.label()).count()
+}
+
 // ⌘Q - 저장하지 않은 창이 있으면 그 창들에 닫기 확인을 띄우고(모두 닫히면 앱이 끝난다), 없으면 바로 끈다
 fn request_quit(app: &AppHandle) {
     let dirty: Vec<String> = app.state::<AppState>().dirty_windows.lock().unwrap().iter().cloned().collect();
@@ -503,7 +510,11 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let file_menu = if cfg!(target_os = "macos") {
         file_menu.build()?
     } else {
-        file_menu.separator().item(&menu_item(app, "settings", "설정…", Some("CmdOrCtrl+Comma"))?).build()?
+        file_menu
+            .separator()
+            .item(&menu_item(app, "check-update", "업데이트 확인…", None)?)
+            .item(&menu_item(app, "settings", "설정…", Some("CmdOrCtrl+Comma"))?)
+            .build()?
     };
 
     let edit_menu = SubmenuBuilder::new(app, "편집")
@@ -567,6 +578,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         submenus.push(
             SubmenuBuilder::new(app, "MDFolio")
                 .item(&PredefinedMenuItem::about(app, Some("MDFolio에 관하여"), None)?)
+                .item(&menu_item(app, "check-update", "업데이트 확인…", None)?)
                 .separator()
                 .item(&menu_item(app, "settings", "설정…", Some("CmdOrCtrl+Comma"))?)
                 .separator()
@@ -613,6 +625,8 @@ pub fn run() {
     let app = builder
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
         .manage(AppState {
             queue: Mutex::new(OpenQueue::default()),
             watcher: Mutex::new(None),
@@ -644,6 +658,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             frontend_ready,
+            other_dirty_windows,
             read_text,
             path_exists,
             watch_file,

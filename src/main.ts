@@ -9,6 +9,7 @@ import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./styles.css";
 import { applyDocumentTheme, DOC_THEMES, type DocTheme, documentStyleSheet, isDocTheme, type ResolvedTheme } from "./doc-styles";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor";
+import { checkForUpdates, type UpdateUi } from "./updater";
 import { Finder, type FindResult } from "./find";
 import { basename, dirname, isExternalUrl, isMarkdownPath, resolvePath } from "./paths";
 import { renderMarkdown, renderMermaid, showMermaidSource, slugify, upgradeCallouts } from "./render";
@@ -41,13 +42,14 @@ import {
   type TileSpan,
   MAX_CUSTOM_COLUMNS,
   MAX_PANES,
-  MAX_SPAN_ROWS,
   modeForCount,
   packTiles,
   paneCountOf,
   PRESET_MODES,
   PRESETS,
   restoreLayout,
+  trackRatios,
+  type Tracks,
 } from "./layout";
 
 type ThemeMode = "auto" | "light" | "dark";
@@ -873,6 +875,9 @@ function createPane(reference?: Pane, side: PaneSide = "after"): Pane {
     },
     true,
   );
+  content.addEventListener("pointerdown", (event) => {
+    if (event.button === 0) lockSelectionTo(pane);
+  });
   findInput.addEventListener("input", () => runFind(pane));
   findInput.addEventListener("keydown", (event) => {
     if (event.key === "Enter" && !event.isComposing) {
@@ -886,7 +891,13 @@ function createPane(reference?: Pane, side: PaneSide = "after"): Pane {
   previousButton.addEventListener("click", () => updateFindCount(pane, finder.move(-1)));
   nextButton.addEventListener("click", () => updateFindCount(pane, finder.move(1)));
   closeButton.addEventListener("click", () => closeFind(pane));
-  spanHandle.addEventListener("pointerdown", (event) => startSpanDrag(event, pane));
+  spanHandle.addEventListener("pointerdown", (event) => startCornerDrag(event, pane));
+  spanHandle.addEventListener("dblclick", () => {
+    setTracks(null);
+    applyGrid();
+    renderGutters();
+    scheduleSave();
+  });
 
   const index = reference ? state.panes.indexOf(reference) + (side === "after" ? 1 : 0) : state.panes.length;
   state.panes.splice(index, 0, pane);
@@ -932,8 +943,10 @@ function applyGrid(preview?: GridPreview): void {
   }
   const columns = effectiveColumns(preview && preview.columns !== undefined ? preview.columns : layout.customColumns, elements.length);
   const { placements, rows } = packTiles(spans, columns);
-  panesElement.style.gridTemplateColumns = `repeat(${columns}, minmax(0, 1fr))`;
-  panesElement.style.gridTemplateRows = `repeat(${rows}, minmax(0, 1fr))`;
+  // 끄는 중 미리보기는 칸 수가 달라질 수 있어 같은 크기로, 지금 배치는 끌어 정한 비율로 그린다
+  const saved = preview ? undefined : layout.customTracks;
+  panesElement.style.gridTemplateColumns = trackRatios(saved?.columns, columns).map((value) => `minmax(0, ${value}fr)`).join(" ");
+  panesElement.style.gridTemplateRows = trackRatios(saved?.rows, rows).map((value) => `minmax(0, ${value}fr)`).join(" ");
   placements.forEach((placement, index) => {
     elements[index].style.gridColumn = `${placement.column} / span ${placement.columns}`;
     elements[index].style.gridRow = `${placement.row} / span ${placement.rows}`;
@@ -1106,12 +1119,27 @@ function trackSizes(template: string): number[] {
     .filter((value) => Number.isFinite(value));
 }
 
-// 고정 배치에서 칸 사이 경계선을 끌어 비율을 정한다(배치마다 따로 기억, 두 번 누르면 같은 크기로)
+// 지금 배치의 열·줄 비율을 읽고 쓴다(고정 배치는 배치마다, 사용자 지정은 하나)
+function currentTracks(): Tracks {
+  const layout = state.layout;
+  if (isPreset(layout.mode)) return layout.tracks[layout.mode] ?? defaultTracks(layout.mode);
+  const style = getComputedStyle(panesElement);
+  const columns = trackSizes(style.gridTemplateColumns).length;
+  const rows = trackSizes(style.gridTemplateRows).length;
+  return { columns: trackRatios(layout.customTracks?.columns, columns), rows: trackRatios(layout.customTracks?.rows, rows) };
+}
+
+function setTracks(tracks: Tracks | null): void {
+  const layout = state.layout;
+  if (isPreset(layout.mode)) layout.tracks[layout.mode] = tracks ?? defaultTracks(layout.mode);
+  else layout.customTracks = tracks ?? undefined;
+}
+
+// 칸 사이 경계선을 끌어 비율을 정한다(고정 배치는 배치마다 따로 기억, 두 번 누르면 같은 크기로)
 function renderGutters(): void {
   gutterLayer.replaceChildren();
   const layout = state.layout;
-  if (!isPreset(layout.mode) || layout.locked) return;
-  const mode = layout.mode;
+  if (layout.locked) return;
   const style = getComputedStyle(panesElement);
   for (const axis of ["columns", "rows"] as const) {
     const sizes = trackSizes(axis === "columns" ? style.gridTemplateColumns : style.gridTemplateRows);
@@ -1123,82 +1151,89 @@ function renderGutters(): void {
       gutter.style[axis === "columns" ? "left" : "top"] = `${offset + GRID_GAP_PX / 2}px`;
       gutter.dataset.tip = "크기 조절";
       gutter.addEventListener("dblclick", () => {
-        layout.tracks[mode] = defaultTracks(mode);
+        setTracks(null);
         applyGrid();
         renderGutters();
         scheduleSave();
       });
-      gutter.addEventListener("pointerdown", (event) => startGutterDrag(event, gutter, axis, index, sizes));
+      gutter.addEventListener("pointerdown", (event) => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        gutter.setPointerCapture(event.pointerId);
+        gutter.classList.add("dragging");
+        startTrackDrag(event, gutter, axis === "columns" ? index : null, axis === "rows" ? index : null);
+      });
       gutterLayer.append(gutter);
     }
   }
 }
 
-function startGutterDrag(event: PointerEvent, gutter: HTMLElement, axis: "columns" | "rows", index: number, startSizes: number[]): void {
-  const layout = state.layout;
-  if (!isPreset(layout.mode)) return;
-  const mode = layout.mode;
-  event.preventDefault();
-  gutter.setPointerCapture(event.pointerId);
-  gutter.classList.add("dragging");
+// 경계선(열 경계 column, 줄 경계 row - 1부터, 그 앞뒤 칸 사이)을 끈다. 모서리 손잡이는 둘을 함께 끈다
+function startTrackDrag(event: PointerEvent, capture: HTMLElement, column: number | null, row: number | null): void {
   beginLayoutEdit();
-  const start = axis === "columns" ? event.clientX : event.clientY;
-  const before = startSizes[index - 1];
-  const after = startSizes[index];
+  const style = getComputedStyle(panesElement);
+  const startPixels = { columns: trackSizes(style.gridTemplateColumns), rows: trackSizes(style.gridTemplateRows) };
+  const startX = event.clientX;
+  const startY = event.clientY;
+  // 비율은 픽셀 크기 그대로 둔다(fr 은 서로의 비만 본다)
+  const resize = (sizes: number[], index: number, delta: number): number[] => {
+    const before = sizes[index - 1];
+    const after = sizes[index];
+    const limit = Math.min(MIN_PANE_SIZE, (before + after) / 2);
+    const size = Math.min(before + after - limit, Math.max(limit, before + delta));
+    const next = [...sizes];
+    next[index - 1] = size;
+    next[index] = before + after - size;
+    return next;
+  };
   const onMove = (moveEvent: PointerEvent) => {
-    const delta = (axis === "columns" ? moveEvent.clientX : moveEvent.clientY) - start;
-    const size = Math.min(before + after - MIN_PANE_SIZE, Math.max(MIN_PANE_SIZE, before + delta));
-    const sizes = [...startSizes];
-    sizes[index - 1] = size;
-    sizes[index] = before + after - size;
-    const tracks = layout.tracks[mode] ?? defaultTracks(mode);
-    layout.tracks[mode] = { ...tracks, [axis]: sizes };
+    const columns = column === null ? startPixels.columns : resize(startPixels.columns, column, moveEvent.clientX - startX);
+    const rows = row === null ? startPixels.rows : resize(startPixels.rows, row, moveEvent.clientY - startY);
+    setTracks({ columns, rows });
     applyGrid();
-    gutter.style[axis === "columns" ? "left" : "top"] = `${sizes.slice(0, index).reduce((sum, value) => sum + value, 0) + GRID_GAP_PX * (index - 1) + GRID_GAP_PX / 2}px`;
   };
   const onUp = () => {
-    gutter.removeEventListener("pointermove", onMove);
-    gutter.removeEventListener("pointerup", onUp);
+    capture.removeEventListener("pointermove", onMove);
+    capture.removeEventListener("pointerup", onUp);
+    capture.classList.remove("dragging");
     endLayoutEdit();
     renderGutters();
     scheduleSave();
   };
-  gutter.addEventListener("pointermove", onMove);
-  gutter.addEventListener("pointerup", onUp);
+  capture.addEventListener("pointermove", onMove);
+  capture.addEventListener("pointerup", onUp);
 }
 
-// 사용자 지정 배치: 칸 오른쪽 아래 모서리를 끌어 그 칸이 가로·세로 몇 칸을 차지할지 정한다(나머지는 빈자리 채우기)
-function startSpanDrag(event: PointerEvent, pane: Pane): void {
-  const layout = state.layout;
-  if (layout.mode !== "custom" || layout.locked) return;
+// 칸 오른쪽 아래 모서리 - 그 칸의 오른쪽·아래 경계선을 함께 끌어 크기를 바꾼다(맨 끝 칸이면 그쪽은 그대로)
+function startCornerDrag(event: PointerEvent, pane: Pane): void {
+  if (event.button !== 0 || state.layout.locked || state.panes.length < 2) return;
+  const { columns, rows } = currentTracks();
+  const area = gridArea(pane);
+  const column = area.columnEnd < columns.length + 1 ? area.columnEnd - 1 : null;
+  const row = area.rowEnd < rows.length + 1 ? area.rowEnd - 1 : null;
+  if (column === null && row === null) return;
   event.preventDefault();
   event.stopPropagation();
   const handle = event.currentTarget as HTMLElement;
   handle.setPointerCapture(event.pointerId);
-  beginLayoutEdit();
-  const area = panesElement.getBoundingClientRect();
-  const gridColumns = effectiveColumns(layout.customColumns, state.panes.length);
-  const rows = packTiles(layout.spans, gridColumns).rows;
-  const cellWidth = (area.width - GRID_GAP_PX * (gridColumns - 1)) / gridColumns;
-  const cellHeight = (area.height - GRID_GAP_PX * (rows - 1)) / rows;
-  const origin = pane.element.getBoundingClientRect();
-  const onMove = (moveEvent: PointerEvent) => {
-    const index = state.panes.indexOf(pane);
-    const columns = Math.min(gridColumns, Math.max(1, Math.round((moveEvent.clientX - origin.left + GRID_GAP_PX) / (cellWidth + GRID_GAP_PX))));
-    const spanRows = Math.min(MAX_SPAN_ROWS, Math.max(1, Math.round((moveEvent.clientY - origin.top + GRID_GAP_PX) / (cellHeight + GRID_GAP_PX))));
-    const span = layout.spans[index];
-    if (span.columns === columns && span.rows === spanRows) return;
-    layout.spans[index] = { ...span, columns, rows: spanRows };
-    applyGrid();
+  handle.classList.add("dragging");
+  startTrackDrag(event, handle, column, row);
+}
+
+// 칸이 차지한 격자 끝 선 번호(CSS grid 선 번호, 1부터)
+function gridArea(pane: Pane): { columnEnd: number; rowEnd: number } {
+  const style = getComputedStyle(pane.element);
+  const end = (start: string, finish: string) => {
+    const first = Number.parseInt(start, 10) || 1;
+    const span = /span\s+(\d+)/.exec(finish);
+    if (span) return first + Number(span[1]);
+    const line = Number.parseInt(finish, 10);
+    return Number.isFinite(line) ? line : first + 1;
   };
-  const onUp = () => {
-    handle.removeEventListener("pointermove", onMove);
-    handle.removeEventListener("pointerup", onUp);
-    endLayoutEdit();
-    scheduleSave();
+  return {
+    columnEnd: end(style.gridColumnStart, style.gridColumnEnd),
+    rowEnd: end(style.gridRowStart, style.gridRowEnd),
   };
-  handle.addEventListener("pointermove", onMove);
-  handle.addEventListener("pointerup", onUp);
 }
 
 function layoutIcon(mode: LayoutMode): string {
@@ -1492,6 +1527,56 @@ function toggleOrientation(): void {
   showToast(PRESETS[layout.mode].label);
 }
 
+// 글자를 끌어 고르는 동안 다른 칸으로 선택이 번지지 않게, 손을 뗄 때까지 다른 칸은 고를 수 없게 한다
+function lockSelectionTo(pane: Pane): void {
+  pane.element.classList.add("selection-source");
+  panesElement.classList.add("selecting");
+  const others = state.panes.filter((other) => other !== pane).flatMap((other) => other.tabs.map((tab) => tab.host));
+  for (const host of others) host.dataset.noSelect = "";
+  const release = () => {
+    for (const host of others) delete host.dataset.noSelect;
+    window.removeEventListener("pointerup", release);
+    window.removeEventListener("pointercancel", release);
+    panesElement.classList.remove("selecting");
+    pane.element.classList.remove("selection-source");
+  };
+  window.addEventListener("pointerup", release);
+  window.addEventListener("pointercancel", release);
+}
+
+type Direction = "left" | "right" | "up" | "down";
+
+// 지금 칸의 가운데에서 그 방향에 있는 칸 중 가장 가까운 칸(옆으로 어긋난 정도는 두 배로 친다)
+function focusPaneToward(direction: Direction): void {
+  const from = activePane();
+  const origin = from.element.getBoundingClientRect();
+  const ox = origin.left + origin.width / 2;
+  const oy = origin.top + origin.height / 2;
+  let best: Pane | null = null;
+  let bestScore = Infinity;
+  for (const pane of state.panes) {
+    if (pane === from) continue;
+    const rect = pane.element.getBoundingClientRect();
+    const ahead =
+      direction === "left" ? origin.left - rect.right : direction === "right" ? rect.left - origin.right : direction === "up" ? origin.top - rect.bottom : rect.top - origin.bottom;
+    if (ahead < -GRID_GAP_PX) continue;
+    const horizontal = direction === "left" || direction === "right";
+    const side = horizontal
+      ? Math.max(0, rect.top - oy, oy - rect.bottom)
+      : Math.max(0, rect.left - ox, ox - rect.right);
+    const score = Math.max(0, ahead) + side * 2;
+    if (score < bestScore) {
+      bestScore = score;
+      best = pane;
+    }
+  }
+  if (!best) return;
+  setActivePane(best);
+  const tab = activeTabOf(best);
+  if (tab?.mode === "edit" && tab.editor) tab.editor.focus();
+  else tab?.host.focus({ preventScroll: true });
+}
+
 function focusPane(delta: number): void {
   if (state.panes.length < 2) return;
   const index = state.panes.indexOf(activePane());
@@ -1627,7 +1712,7 @@ interface DragToPanesOptions {
 }
 
 // 칸 위로 끌어 놓기(탭·트리 파일 공용) - 칸 가장자리·빈자리 위에서는 새 칸이 들어갈 자리를 미리 열고
-// 다른 칸이 비켜나는 모습을 보여 준다(safety 영상 벽 방식). 놓을 곳 판정·표시는 같고 놓았을 때 할 일만 다르다
+// 다른 칸이 비켜나는 모습을 보여 준다(영상 벽 방식). 놓을 곳 판정·표시는 같고 놓았을 때 할 일만 다르다
 function dragToPanes(event: PointerEvent, options: DragToPanesOptions): void {
   const startX = event.clientX;
   const startY = event.clientY;
@@ -1753,7 +1838,7 @@ async function openFileAt(path: string, dropped: DropTarget): Promise<void> {
 }
 
 // 칸 순서 끌기 - 다른 칸 위에 오면 그 자리로 옮겨 그리고 다른 칸은 비켜난다. 빈자리 위면 그 자리에 고정해 미리 그린다.
-// 방금 자리를 바꾼 칸 위에서는 포인터가 벗어날 때까지 다시 바꾸지 않는다(크기가 다른 칸끼리 번갈아 튕기지 않게). safety 영상 벽과 같은 규칙
+// 방금 자리를 바꾼 칸 위에서는 포인터가 벗어날 때까지 다시 바꾸지 않는다(크기가 다른 칸끼리 번갈아 튕기지 않게)
 function startPaneDrag(event: PointerEvent, pane: Pane): void {
   if (event.button !== 0 || state.layout.locked || state.panes.length < 2) return;
   event.preventDefault();
@@ -2150,6 +2235,7 @@ const MENU_ACTIONS: Record<string, () => void> = {
   save: () => void saveTab(),
   "toggle-edit": () => toggleEdit(),
   settings: () => showSettings(),
+  "check-update": () => void checkForUpdates(UPDATE_UI, true),
   "move-tab-new-window": moveActiveTabToNewWindow,
   "open-folder": () => void showFolderDialog(),
   "quick-open": showQuickOpen,
@@ -2251,6 +2337,16 @@ window.addEventListener("keydown", (event) => {
     if (!layoutPopover.hidden) closeLayoutPicker();
     else if (!overlay.hidden) closeOverlay();
     else if (!activePane().findbar.hidden) closeFind(activePane());
+    return;
+  }
+  // ⌥(Alt)+방향키 - 그 방향의 칸으로. 편집기 안에서는 단어 이동·줄 옮기기로 두고, 트리는 트리 이동으로 둔다
+  const arrow = /^Arrow(Left|Right|Up|Down)$/.exec(event.code);
+  if (arrow && event.altKey && !event.shiftKey && !event.metaKey && !event.ctrlKey) {
+    const target = event.target as HTMLElement | null;
+    if (!target?.closest?.(".cm-editor, input, textarea, select")) {
+      event.preventDefault();
+      focusPaneToward(arrow[1].toLowerCase() as Direction);
+    }
     return;
   }
   if (event.ctrlKey && event.code === "Tab") {
@@ -2495,7 +2591,10 @@ function settingsPages(): PageSpec[] {
         { title: "기본 앱", fields: [{ kind: "custom", label: ".md 파일", render: defaultAppControl }] },
         {
           title: "시작",
-          fields: [{ kind: "checkbox", key: "restoreSession", label: "시작 시 이전 세션 복원" }],
+          fields: [
+            { kind: "checkbox", key: "restoreSession", label: "시작 시 이전 세션 복원" },
+            { kind: "checkbox", key: "checkUpdates", label: "시작할 때 새 버전 확인" },
+          ],
         },
         {
           title: "파일",
@@ -2847,6 +2946,25 @@ async function start(): Promise<void> {
   }
   await handleOpenRequest(pending);
   activeTab()?.host.focus({ preventScroll: true });
+  if (IS_MAIN_WINDOW && settings.checkUpdates) window.setTimeout(() => void checkForUpdates(UPDATE_UI, false), UPDATE_CHECK_DELAY_MS);
 }
+
+const UPDATE_CHECK_DELAY_MS = 5000;
+
+const UPDATE_UI: UpdateUi = {
+  appName: APP_NAME,
+  notify: showToast,
+  confirm: (text) => ask(text, { title: APP_NAME, kind: "info", okLabel: "업데이트", cancelLabel: "나중에" }),
+  tell: async (text) => {
+    await message(text, { title: APP_NAME, kind: "info" });
+  },
+  readyToRestart: async () => {
+    if ((await invoke<number>("other_dirty_windows").catch(() => 0)) > 0) {
+      await message("다른 창에 저장하지 않은 문서가 있습니다. 저장하거나 닫은 뒤 다시 업데이트해 주세요.", { title: APP_NAME, kind: "warning" });
+      return false;
+    }
+    return confirmDiscard(allTabs());
+  },
+};
 
 void start();

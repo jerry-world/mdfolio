@@ -1,6 +1,7 @@
-# 버전 태그(v*)를 push 하면 Windows·Linux 판을 빌드해 그 태그의 Release 에 올린다.
-# macOS 판(Apple Silicon dmg)은 로컬에서 빌드해 같은 Release 에 올린다.
-name: release-windows-linux
+# 버전 태그(v*)를 push 하면 macOS(Apple Silicon·Intel)·Windows·Linux 판을 빌드해 그 태그의 Release 에 올린다.
+# 자동 업데이트용 서명 파일(.sig)과 latest.json 도 함께 올린다. 앱은 releases/latest 의 latest.json 을 보므로
+# Release 는 미리 보기(prerelease)로 두지 않는다.
+name: release
 
 on:
   push:
@@ -8,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "파일을 올릴 Release 태그 (예: v0.3.1)"
+        description: "파일을 올릴 Release 태그 (예: v0.4.1)"
         required: true
 
 permissions:
@@ -19,7 +20,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        platform: [windows-latest, ubuntu-22.04]
+        include:
+          - platform: macos-latest
+            args: --target aarch64-apple-darwin
+          - platform: macos-latest
+            args: --target x86_64-apple-darwin
+          - platform: windows-latest
+            args: ""
+          - platform: ubuntu-22.04
+            args: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -38,10 +47,13 @@ jobs:
           cache: npm
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
       - uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          key: ${{ matrix.args }}
 
       - run: npm ci
 
@@ -50,8 +62,11 @@ jobs:
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: "MDFolio __VERSION__ (미리 보기판)"
-          prerelease: true
+          releaseName: "MDFolio __VERSION__"
+          prerelease: false
           releaseDraft: false
+          args: ${{ matrix.args }}

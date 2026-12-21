@@ -6,6 +6,8 @@ export interface Settings {
   restoreSession: boolean;
   /** 열어 둔 파일이 바뀌면 다시 읽기 */
   autoReload: boolean;
+  /** 시작할 때 새 버전 확인(첫 창) */
+  checkUpdates: boolean;
   docWidth: DocWidth;
   docFont: DocFont;
   codeWrap: boolean;
@@ -23,6 +25,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   restoreSession: true,
   autoReload: true,
+  checkUpdates: true,
   docWidth: "normal",
   docFont: "sans",
   codeWrap: false,

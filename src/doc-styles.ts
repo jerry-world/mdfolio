@@ -72,6 +72,7 @@ export function resolveColorScheme(css: string, theme: ResolvedTheme): string {
 }
 
 const EXTRA_STYLES = `
+:host([data-no-select]) .doc, :host([data-no-select]) .doc * { user-select: none; -webkit-user-select: none; }
 :host { display: block; background: var(--doc-bg); }
 .doc { box-sizing: border-box; max-width: var(--doc-max-width, 860px); margin: 0 auto; font-family: var(--doc-font-family, inherit); zoom: var(--doc-zoom, 1); padding: 8px 28px 80px; word-break: keep-all; overflow-wrap: anywhere; }
 .doc img { max-width: 100%; }

@@ -74,6 +74,9 @@ body.platform-mac #titlebar { padding-left: 80px; }
 .doc-host { position: absolute; inset: 0; overflow: auto; }
 .doc-host[hidden] { display: none; }
 .doc-host:focus { outline: none; }
+#panes.selecting .pane:not(.selection-source),
+#panes.selecting .pane:not(.selection-source) .doc-host,
+#panes.selecting .pane:not(.selection-source) .editor-host { user-select: none; -webkit-user-select: none; }
 
 .empty { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted); text-align: center; padding: 20px; }
 .empty[hidden] { display: none; }
@@ -142,7 +145,8 @@ body.layout-editing .doc-host { pointer-events: none; user-select: none; -webkit
 .gutter:hover, .gutter.dragging { background: color-mix(in srgb, var(--accent) 70%, transparent); }
 
 .span-handle { display: none; position: absolute; right: 2px; bottom: 2px; width: 14px; height: 14px; z-index: 7; cursor: nwse-resize; border-right: 2px solid var(--muted); border-bottom: 2px solid var(--muted); border-bottom-right-radius: 3px; opacity: 0.6; }
-#panes.layout-custom:not(.locked) .span-handle { display: block; }
+#panes:not(.locked):not(.layout-single) .span-handle { display: block; }
+.span-handle.dragging { opacity: 1; border-color: var(--accent); }
 .span-handle:hover { opacity: 1; border-color: var(--accent); }
 
 #layout-popover { position: fixed; z-index: 70; width: 268px; padding: 10px; border-radius: 10px; background: var(--overlay-bg); color: var(--overlay-text); border: 1px solid var(--chrome-border); box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3); }

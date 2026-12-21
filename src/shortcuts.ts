@@ -51,6 +51,7 @@ export const SHORTCUT_GROUPS: { title: string; items: [string, string][] }[] = [
       ["Mod+\\", "칸 추가"],
       ["Mod+Shift+\\", "칸 합치기"],
       ["Mod+Alt+\\", "좌우 / 상하 전환"],
+      ["Alt+← / Alt+→ / Alt+↑ / Alt+↓", "그 방향의 칸으로 (편집기 밖)"],
       ["Mod+Alt+→ / Mod+Alt+←", "다음 / 이전 칸"],
       ["Mod+Alt+Shift+→ / Mod+Alt+Shift+←", "탭을 다음 / 이전 칸으로"],
     ],

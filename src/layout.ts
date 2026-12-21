@@ -1,4 +1,4 @@
-// 분할 배치 - safety-management-ui 의 모니터 분할(Full/Half/Quarter)·영상 벽 사용자 지정(칸 크기 끌기, 빈자리 채우기)을 옮겨 왔다
+// 분할 배치 - 모니터 분할(Full/Half/Quarter)과 영상 벽 사용자 지정(칸 크기 끌기, 빈자리 채우기) 방식
 export const PRESET_MODES = ["single", "columns2", "rows2", "columns3", "grid4"] as const;
 export type PresetMode = (typeof PRESET_MODES)[number];
 export type LayoutMode = PresetMode | "custom";
@@ -45,10 +45,17 @@ export interface LayoutState {
   locked: boolean;
   /** 고정 배치마다 경계선을 끌어 정한 칸 비율(배치마다 따로 기억) */
   tracks: Partial<Record<PresetMode, Tracks>>;
-  /** 사용자 지정 배치의 열 수. null 이면 자동(칸 수의 √) - safety 영상 벽 gridColumns 와 같다 */
+  /** 사용자 지정 배치의 열 수. null 이면 자동(칸 수의 √) */
   customColumns: number | null;
   /** 사용자 지정 배치에서 칸(분할 창 순서)마다 차지하는 크기, 없으면 1×1 */
   spans: TileSpan[];
+  /** 사용자 지정 배치에서 경계선을 끌어 정한 열·줄 비율. 열·줄 수가 바뀌면 같은 크기로 돌아간다 */
+  customTracks?: Tracks;
+}
+
+// 저장된 비율이 지금 열(줄) 수와 맞을 때만 쓰고, 아니면 같은 크기
+export function trackRatios(saved: number[] | undefined, count: number): number[] {
+  return saved && saved.length === count && saved.every((value) => value > 0) ? saved : Array.from({ length: count }, () => 1);
 }
 
 export function isPreset(mode: LayoutMode): mode is PresetMode {
@@ -86,7 +93,7 @@ export function effectiveColumns(customColumns: number | null, count: number): n
   return customColumns ?? autoColumns(count);
 }
 
-// 끄는 항목을 대상 항목 자리로 옮기고 나머지는 밀어낸다(safety 영상 벽 moveSiteTo 와 같은 규칙)
+// 끄는 항목을 대상 항목 자리로 옮기고 나머지는 밀어낸다
 export function moveItemTo<T>(order: T[], moving: T, target: T): T[] {
   const from = order.indexOf(moving);
   const to = order.indexOf(target);
@@ -191,6 +198,12 @@ export function restoreLayout(raw: unknown): LayoutState {
   }
   if (typeof source.customColumns === "number") {
     layout.customColumns = Math.min(MAX_CUSTOM_COLUMNS, Math.max(1, Math.round(source.customColumns)));
+  }
+  const savedCustom = source.customTracks;
+  if (savedCustom && Array.isArray(savedCustom.columns) && Array.isArray(savedCustom.rows)) {
+    const columns = positiveNumbers(savedCustom.columns, savedCustom.columns.length);
+    const rows = positiveNumbers(savedCustom.rows, savedCustom.rows.length);
+    if (columns && rows) layout.customTracks = { columns, rows };
   }
   if (Array.isArray(source.spans)) layout.spans = source.spans.map((span) => clampSpan(span, MAX_CUSTOM_COLUMNS));
   return layout;

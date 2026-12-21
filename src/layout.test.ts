@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { autoColumns, defaultLayout, effectiveColumns, emptyCells, modeForCount, moveItemTo, packTiles, restoreLayout } from "./layout";
+import { autoColumns, defaultLayout, effectiveColumns, emptyCells, modeForCount, moveItemTo, packTiles, restoreLayout, trackRatios } from "./layout";
 
 describe("modeForCount", () => {
   it("follows the pane count for preset layouts", () => {
@@ -104,5 +104,20 @@ describe("dynamic custom grid", () => {
   it("restores the automatic column count as null", () => {
     expect(restoreLayout({ customColumns: null }).customColumns).toBeNull();
     expect(defaultLayout().customColumns).toBeNull();
+  });
+});
+
+describe("custom tracks", () => {
+  it("uses saved ratios only when the track count matches", () => {
+    expect(trackRatios([2, 1], 2)).toEqual([2, 1]);
+    expect(trackRatios([2, 1], 3)).toEqual([1, 1, 1]);
+    expect(trackRatios(undefined, 2)).toEqual([1, 1]);
+    expect(trackRatios([0, 1], 2)).toEqual([1, 1]);
+  });
+
+  it("restores valid custom tracks and drops broken ones", () => {
+    expect(restoreLayout({ customTracks: { columns: [300, 500], rows: [400] } }).customTracks).toEqual({ columns: [300, 500], rows: [400] });
+    expect(restoreLayout({ customTracks: { columns: [300, -1], rows: [400] } }).customTracks).toBeUndefined();
+    expect(restoreLayout({ customTracks: "x" }).customTracks).toBeUndefined();
   });
 });

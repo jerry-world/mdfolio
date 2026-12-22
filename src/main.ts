@@ -729,7 +729,7 @@ function renderTabbar(pane: Pane): void {
     element.className = `tab${tab.id === pane.activeTabId ? " active" : ""}${tab.preview ? " preview" : ""}${isDirty(tab) ? " changed" : ""}`;
     element.addEventListener("dblclick", () => makePermanent(pane, tab));
     element.dataset.tabId = String(tab.id);
-    element.title = tab.path;
+    element.dataset.tip = tab.untitled ? "저장하지 않은 새 문서" : tab.path;
     const label = document.createElement("span");
     label.className = "label";
     label.textContent = tabTitle(tab);
@@ -762,7 +762,8 @@ function updateWindowTitle(): void {
   const title = tab ? `${isDirty(tab) ? "• " : ""}${tabTitle(tab)} - ${APP_NAME}` : APP_NAME;
   void appWindow.setTitle(title);
   titlebarTitle.textContent = title;
-  titlebarTitle.title = tab?.path ?? "";
+  if (tab && !tab.untitled) titlebarTitle.dataset.tip = tab.path;
+  else delete titlebarTitle.dataset.tip;
   sidebar.highlight();
 }
 
@@ -1091,8 +1092,28 @@ function insertPaneNextTo(reference: Pane, side: PaneSide, axis: "horizontal" | 
 }
 
 // 분할 창 DOM 을 다시 배치하면 스크롤 위치가 0으로 돌아가므로, 순서가 그대로면 옮기지 않고 바뀐 경우만 되돌린다
+// 칸 수나 사용자 지정 배치 구조가 바뀌면 끌어 정한 비율을 버린다(남은 비율 때문에 새 칸이 좁게 열리지 않게)
+// 시작할 때 세션을 되살리며 칸이 늘어나는 것은 구조 변경으로 치지 않는다(복원이 끝난 뒤 켠다)
+let layoutShape: { count: number; custom: string } | null = null;
+let trackShapeChanges = false;
+
+function forgetStaleTracks(): void {
+  const layout = state.layout;
+  fitSpans();
+  const shape = {
+    count: state.panes.length,
+    custom: layout.mode === "custom" ? `${layout.customColumns}:${JSON.stringify(layout.spans)}` : "",
+  };
+  if (trackShapeChanges && layoutShape) {
+    if (layout.mode === "custom" && (shape.count !== layoutShape.count || shape.custom !== layoutShape.custom)) layout.customTracks = undefined;
+    else if (layout.mode !== "custom" && shape.count !== layoutShape.count) delete layout.tracks[layout.mode];
+  }
+  layoutShape = shape;
+}
+
 function layoutPanes(): void {
   state.layingOut = true;
+  forgetStaleTracks();
   const layout = state.layout;
   panesElement.className = `layout-${layout.mode}${layout.locked ? " locked" : ""}`;
   const wanted = [...state.panes.map((pane) => pane.element), cellLayer, gutterLayer];
@@ -1139,6 +1160,10 @@ function setTracks(tracks: Tracks | null): void {
 function renderGutters(): void {
   gutterLayer.replaceChildren();
   const layout = state.layout;
+  for (const pane of state.panes) {
+    const { column, row } = cornerEdges(pane);
+    pane.element.classList.toggle("no-corner", column === null && row === null);
+  }
   if (layout.locked) return;
   const style = getComputedStyle(panesElement);
   for (const axis of ["columns", "rows"] as const) {
@@ -1150,6 +1175,8 @@ function renderGutters(): void {
       gutter.className = `gutter ${axis === "columns" ? "vertical" : "horizontal"}`;
       gutter.style[axis === "columns" ? "left" : "top"] = `${offset + GRID_GAP_PX / 2}px`;
       gutter.dataset.tip = "크기 조절";
+      gutter.dataset.axis = axis;
+      gutter.dataset.index = String(index);
       gutter.addEventListener("dblclick", () => {
         setTracks(null);
         applyGrid();
@@ -1179,7 +1206,7 @@ function startTrackDrag(event: PointerEvent, capture: HTMLElement, column: numbe
   const resize = (sizes: number[], index: number, delta: number): number[] => {
     const before = sizes[index - 1];
     const after = sizes[index];
-    const limit = Math.min(MIN_PANE_SIZE, (before + after) / 2);
+    const limit = Math.min(MIN_PANE_SIZE, (before + after) / 4);
     const size = Math.min(before + after - limit, Math.max(limit, before + delta));
     const next = [...sizes];
     next[index - 1] = size;
@@ -1191,6 +1218,7 @@ function startTrackDrag(event: PointerEvent, capture: HTMLElement, column: numbe
     const rows = row === null ? startPixels.rows : resize(startPixels.rows, row, moveEvent.clientY - startY);
     setTracks({ columns, rows });
     applyGrid();
+    placeGutters();
   };
   const onUp = () => {
     capture.removeEventListener("pointermove", onMove);
@@ -1204,13 +1232,35 @@ function startTrackDrag(event: PointerEvent, capture: HTMLElement, column: numbe
   capture.addEventListener("pointerup", onUp);
 }
 
-// 칸 오른쪽 아래 모서리 - 그 칸의 오른쪽·아래 경계선을 함께 끌어 크기를 바꾼다(맨 끝 칸이면 그쪽은 그대로)
-function startCornerDrag(event: PointerEvent, pane: Pane): void {
-  if (event.button !== 0 || state.layout.locked || state.panes.length < 2) return;
+// 경계선을 지금 칸 크기에 맞춰 옮긴다(다시 만들면 끄는 중인 포인터를 놓친다)
+function placeGutters(): void {
+  const style = getComputedStyle(panesElement);
+  const sizes = { columns: trackSizes(style.gridTemplateColumns), rows: trackSizes(style.gridTemplateRows) };
+  for (const gutter of gutterLayer.querySelectorAll<HTMLElement>(".gutter")) {
+    const axis = gutter.dataset.axis as "columns" | "rows";
+    const index = Number(gutter.dataset.index);
+    const offset = sizes[axis].slice(0, index).reduce((sum, value) => sum + value, 0) + GRID_GAP_PX * (index - 1);
+    gutter.style[axis === "columns" ? "left" : "top"] = `${offset + GRID_GAP_PX / 2}px`;
+  }
+}
+
+// 창 크기·사이드바 너비가 바뀌면 경계도 움직이므로 손잡이를 따라 옮긴다
+new ResizeObserver(placeGutters).observe(panesElement);
+
+// 그 칸의 오른쪽·아래 경계선 번호. 맨 끝이라 경계선이 없으면 null
+function cornerEdges(pane: Pane): { column: number | null; row: number | null } {
   const { columns, rows } = currentTracks();
   const area = gridArea(pane);
-  const column = area.columnEnd < columns.length + 1 ? area.columnEnd - 1 : null;
-  const row = area.rowEnd < rows.length + 1 ? area.rowEnd - 1 : null;
+  return {
+    column: area.columnEnd <= columns.length ? area.columnEnd - 1 : null,
+    row: area.rowEnd <= rows.length ? area.rowEnd - 1 : null,
+  };
+}
+
+// 칸 오른쪽 아래 모서리 - 그 칸의 오른쪽·아래 경계선을 함께 끌어 크기를 바꾼다
+function startCornerDrag(event: PointerEvent, pane: Pane): void {
+  if (event.button !== 0 || state.layout.locked || state.panes.length < 2) return;
+  const { column, row } = cornerEdges(pane);
   if (column === null && row === null) return;
   event.preventDefault();
   event.stopPropagation();
@@ -1703,26 +1753,23 @@ function changesLayout(target: DropTarget | null): boolean {
   return target?.kind === "insert" || target?.kind === "cell";
 }
 
-interface DragToPanesOptions {
-  label: string;
-  /** 끄는 탭이 있던 칸(탭 하나뿐인 자기 칸의 가장자리는 판정하지 않는다) */
-  source?: Pane;
-  onStart?: () => void;
-  onDrop: (target: DropTarget) => void;
+interface DropSession {
+  /** 포인터(화면 좌표)가 움직였을 때. 판정이 바뀌면 표시·미리보기를 다시 그린다 */
+  update: (x: number, y: number, allowLayoutChange?: boolean) => void;
+  /** 끝내고 마지막 놓을 곳을 돌려준다(표시는 지운다) */
+  finish: () => DropTarget | null;
 }
 
-// 칸 위로 끌어 놓기(탭·트리 파일 공용) - 칸 가장자리·빈자리 위에서는 새 칸이 들어갈 자리를 미리 열고
-// 다른 칸이 비켜나는 모습을 보여 준다(영상 벽 방식). 놓을 곳 판정·표시는 같고 놓았을 때 할 일만 다르다
-function dragToPanes(event: PointerEvent, options: DragToPanesOptions): void {
-  const startX = event.clientX;
-  const startY = event.clientY;
-  let ghost: HTMLDivElement | null = null;
+// 칸 위로 끌어 놓기의 판정·표시(탭·트리 파일·바깥 파일 공용) - 칸 가장자리·빈자리 위에서는 새 칸이 들어갈 자리를 미리 열고
+// 다른 칸이 비켜나는 모습을 보여 준다(영상 벽 방식)
+function createDropSession(source?: Pane): DropSession {
   let target: DropTarget | null = null;
   let targetKey = "";
   let changedAt = 0;
   const placeholder = document.createElement("div");
   placeholder.className = "pane-placeholder";
   placeholder.textContent = "새 칸";
+  beginLayoutEdit();
 
   const showPreview = (next: DropTarget | null) => {
     let columns: number | null = state.layout.mode === "custom" ? state.layout.customColumns : null;
@@ -1747,50 +1794,76 @@ function dragToPanes(event: PointerEvent, options: DragToPanesOptions): void {
     animateGrid(() => applyGrid({ elements, spans, custom: true, columns }));
   };
 
+  return {
+    update(x, y, allowLayoutChange = true) {
+      let next = findDropTarget(x, y, source);
+      if (next === undefined) return;
+      if (next && changesLayout(next) && !allowLayoutChange) next = next.kind === "insert" ? { kind: "pane", pane: next.pane } : null;
+      const key = dropTargetKey(next);
+      if (key === targetKey) return;
+      // 미리보기로 칸이 움직인 직후에는 포인터 아래가 바뀌어 판정이 오가므로 잠깐 기다린다
+      const now = performance.now();
+      if ((changesLayout(next) || changesLayout(target)) && now - changedAt < PREVIEW_SETTLE_MS) return;
+      target = next;
+      targetKey = key;
+      changedAt = now;
+      clearDropMarkers();
+      if (target?.kind === "tab") target.marker.classList.add(target.side === "before" ? "drop-before" : "drop-after");
+      else if (target?.kind === "end") target.pane.tabbar.classList.add("drop-end");
+      else if (target?.kind === "pane") showDropZone(target.pane, null);
+      showPreview(target);
+    },
+    finish() {
+      clearDropMarkers();
+      const hadPreview = placeholder.isConnected;
+      placeholder.remove();
+      endLayoutEdit();
+      if (hadPreview && !target) applyGrid();
+      return target;
+    },
+  };
+}
+
+interface DragToPanesOptions {
+  label: string;
+  /** 끄는 탭이 있던 칸(탭 하나뿐인 자기 칸의 가장자리는 판정하지 않는다) */
+  source?: Pane;
+  onStart?: () => void;
+  onDrop: (target: DropTarget) => void;
+}
+
+function dragToPanes(event: PointerEvent, options: DragToPanesOptions): void {
+  const startX = event.clientX;
+  const startY = event.clientY;
+  let ghost: HTMLDivElement | null = null;
+  let session: DropSession | null = null;
+
   const onMove = (moveEvent: PointerEvent) => {
+    const distance = Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY);
     if (!ghost) {
-      if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < DRAG_THRESHOLD) return;
+      if (distance < DRAG_THRESHOLD) return;
       ghost = document.createElement("div");
       ghost.className = "drag-ghost";
       ghost.textContent = options.label;
       document.body.append(ghost);
-      beginLayoutEdit();
+      session = createDropSession(options.source);
       options.onStart?.();
     }
     ghost.style.left = `${moveEvent.clientX + 12}px`;
     ghost.style.top = `${moveEvent.clientY + 8}px`;
-    let next = findDropTarget(moveEvent.clientX, moveEvent.clientY, options.source);
-    if (next === undefined) return;
-    if (next && changesLayout(next) && Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < LAYOUT_PREVIEW_MIN_DRAG_PX) {
-      next = next.kind === "insert" ? { kind: "pane", pane: next.pane } : null;
-    }
-    const key = dropTargetKey(next);
-    if (key === targetKey) return;
-    // 미리보기로 칸이 움직인 직후에는 포인터 아래가 바뀌어 판정이 오가므로 잠깐 기다린다
-    const now = performance.now();
-    if ((changesLayout(next) || changesLayout(target)) && now - changedAt < PREVIEW_SETTLE_MS) return;
-    target = next;
-    targetKey = key;
-    changedAt = now;
-    clearDropMarkers();
-    if (target?.kind === "tab") target.marker.classList.add(target.side === "before" ? "drop-before" : "drop-after");
-    else if (target?.kind === "end") target.pane.tabbar.classList.add("drop-end");
-    else if (target?.kind === "pane") showDropZone(target.pane, null);
-    showPreview(target);
+    session?.update(moveEvent.clientX, moveEvent.clientY, distance >= LAYOUT_PREVIEW_MIN_DRAG_PX);
   };
 
   const onUp = () => {
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
-    clearDropMarkers();
-    const hadPreview = placeholder.isConnected;
-    placeholder.remove();
-    if (!ghost) return;
+    if (!ghost || !session) return;
     ghost.remove();
-    endLayoutEdit();
-    const dropped = target as DropTarget | null;
-    if (dropped) options.onDrop(dropped);
-    if (dropped || hadPreview) applyGrid();
+    const dropped = session.finish();
+    if (dropped) {
+      options.onDrop(dropped);
+      applyGrid();
+    }
   };
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
@@ -1827,14 +1900,30 @@ function startFileDrag(event: PointerEvent, path: string, onStart: () => void): 
   dragToPanes(event, { label: basename(path), onStart, onDrop: (dropped) => void openFileAt(path, dropped) });
 }
 
-async function openFileAt(path: string, dropped: DropTarget): Promise<void> {
+async function openDroppedFiles(request: OpenRequest, target: DropTarget | null): Promise<void> {
+  if (request.folder) await sidebar.open(request.folder);
+  if (!request.files.length) return;
+  if (!target) {
+    await openFiles(request.files);
+    return;
+  }
+  const [first, ...rest] = request.files;
+  const tab = await openFileAt(first, target);
+  const pane = tab ? paneOfTab(tab) : null;
+  for (const path of rest) await openFile(path, pane ? { pane } : {});
+  applyGrid();
+  if (tab && pane) activateTab(pane, tab);
+}
+
+async function openFileAt(path: string, dropped: DropTarget): Promise<Tab | null> {
   let pane: Pane | null = null;
   if (dropped.kind === "tab" || dropped.kind === "end" || dropped.kind === "pane") pane = dropped.pane;
   else if (dropped.kind === "insert") pane = insertPaneNextTo(dropped.pane, dropped.side, dropped.axis);
   else if (dropped.kind === "cell") pane = addPaneAtCell(dropped.cell);
-  if (!pane) return;
+  if (!pane) return null;
   const tab = await openFile(path, { pane });
   if (dropped.kind === "tab" && paneOfTab(tab) === pane) moveTab(tab, pane, pane, dropped.index);
+  return tab;
 }
 
 // 칸 순서 끌기 - 다른 칸 위에 오면 그 자리로 옮겨 그리고 다른 칸은 비켜난다. 빈자리 위면 그 자리에 고정해 미리 그린다.
@@ -2918,6 +3007,9 @@ async function start(): Promise<void> {
   setActivePane(createPane());
   layoutPanes();
   if (IS_MAIN_WINDOW && settings.restoreSession) await restoreSession();
+  layoutShape = null;
+  forgetStaleTracks();
+  trackShapeChanges = true;
 
   // 메뉴·열기 요청·폴더 변경은 이 창 앞으로 온 것만 받는다(다른 창으로 간 것까지 받지 않게 창 단위로 듣는다)
   await currentWindow.listen<OpenRequest>("open-request", (event) => void handleOpenRequest(event.payload));
@@ -2929,12 +3021,28 @@ async function start(): Promise<void> {
   await currentWindow.onCloseRequested(async (event) => {
     if (!(await confirmDiscard(allTabs()))) event.preventDefault();
   });
+  // Finder·탐색기에서 끌어 온 파일 - 탭을 끌 때와 같은 판정으로 놓은 칸·탭 사이·새 칸에 연다
+  let externalDrop: DropSession | null = null;
   await getCurrentWebview().onDragDropEvent((event) => {
-    if (event.payload.type !== "drop") return;
+    const payload = event.payload;
+    if (payload.type === "leave") {
+      externalDrop?.finish();
+      externalDrop = null;
+      return;
+    }
     const scale = window.devicePixelRatio || 1;
-    const { x, y } = event.payload.position;
-    const pane = paneFromElement(document.elementFromPoint(x / scale, y / scale));
-    void invoke<OpenRequest>("classify_paths", { paths: event.payload.paths }).then((request) => handleOpenRequest(request, pane));
+    const x = payload.position.x / scale;
+    const y = payload.position.y / scale;
+    if (payload.type === "enter" || payload.type === "over") {
+      externalDrop ??= createDropSession();
+      externalDrop.update(x, y);
+      return;
+    }
+    if (!externalDrop) externalDrop = createDropSession();
+    externalDrop.update(x, y);
+    const target = externalDrop.finish();
+    externalDrop = null;
+    void invoke<OpenRequest>("classify_paths", { paths: payload.paths }).then((request) => openDroppedFiles(request, target));
   });
 
   const pending = await invoke<OpenRequest>("frontend_ready");

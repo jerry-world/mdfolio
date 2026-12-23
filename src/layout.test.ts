@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { autoColumns, defaultLayout, effectiveColumns, emptyCells, modeForCount, moveItemTo, packTiles, restoreLayout, trackRatios } from "./layout";
+import { autoColumns, closeGap, defaultLayout, effectiveColumns, emptyCells, modeForCount, moveItemTo, packTiles, restoreLayout, trackRatios } from "./layout";
 
 describe("modeForCount", () => {
   it("follows the pane count for preset layouts", () => {
@@ -119,5 +119,35 @@ describe("custom tracks", () => {
     expect(restoreLayout({ customTracks: { columns: [300, 500], rows: [400] } }).customTracks).toEqual({ columns: [300, 500], rows: [400] });
     expect(restoreLayout({ customTracks: { columns: [300, -1], rows: [400] } }).customTracks).toBeUndefined();
     expect(restoreLayout({ customTracks: "x" }).customTracks).toBeUndefined();
+  });
+});
+
+describe("closeGap", () => {
+  const tile = (column: number, row: number, columns = 1, rows = 1) => ({ column, row, columns, rows });
+
+  it("gives the whole area to the last pane", () => {
+    expect(closeGap([tile(1, 1), tile(2, 1)], 1)).toEqual({ columns: 1, spans: [{ columns: 1, rows: 1, pin: { column: 1, row: 1 } }] });
+    expect(closeGap([tile(1, 1), tile(2, 1)], 0)).toEqual({ columns: 1, spans: [{ columns: 1, rows: 1, pin: { column: 1, row: 1 } }] });
+  });
+
+  it("drops the closed column and keeps the others side by side", () => {
+    const result = closeGap([tile(1, 1), tile(2, 1), tile(3, 1)], 1);
+    expect(result.columns).toBe(2);
+    expect(result.spans.map((span) => span.pin?.column)).toEqual([1, 2]);
+  });
+
+  it("lets the neighbour fill the hole without leaving empty cells in any single close of a 2x2", () => {
+    const grid = [tile(1, 1), tile(2, 1), tile(1, 2), tile(2, 2)];
+    for (const removed of grid.keys()) {
+      const { columns, spans } = closeGap(grid, removed);
+      const packed = packTiles(spans, columns);
+      expect(emptyCells(packed.placements, packed.rows, columns)).toEqual([]);
+    }
+  });
+
+  it("closes a tall pane by widening both panes beside it", () => {
+    const { columns, spans } = closeGap([tile(1, 1, 1, 2), tile(2, 1), tile(2, 2)], 0);
+    expect(columns).toBe(1);
+    expect(spans.map((span) => span.pin?.row)).toEqual([1, 2]);
   });
 });

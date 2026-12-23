@@ -208,3 +208,47 @@ export function restoreLayout(raw: unknown): LayoutState {
   if (Array.isArray(source.spans)) layout.spans = source.spans.map((span) => clampSpan(span, MAX_CUSTOM_COLUMNS));
   return layout;
 }
+
+// 칸 하나를 뺀 자리를 옆 칸이 넓어져 채우게 하고, 아무 칸도 나뉘지 않는 열·줄은 합친다.
+// 빈 쪽 한 변을 딱 맞게 채우는 이웃(왼쪽, 오른쪽, 위, 아래 순)이 없으면 그 자리는 빈자리로 남는다
+export function closeGap(placements: Placement[], removed: number): { columns: number; spans: TileSpan[] } {
+  const hole = placements[removed];
+  const rest = placements.filter((_, index) => index !== removed).map((placement) => ({ ...placement }));
+  const inRows = (tile: Placement) => tile.row >= hole.row && tile.row + tile.rows <= hole.row + hole.rows;
+  const inColumns = (tile: Placement) => tile.column >= hole.column && tile.column + tile.columns <= hole.column + hole.columns;
+  const total = (tiles: Placement[], key: "rows" | "columns") => tiles.reduce((sum, tile) => sum + tile[key], 0);
+  const left = rest.filter((tile) => tile.column + tile.columns === hole.column && inRows(tile));
+  const right = rest.filter((tile) => tile.column === hole.column + hole.columns && inRows(tile));
+  const above = rest.filter((tile) => tile.row + tile.rows === hole.row && inColumns(tile));
+  const below = rest.filter((tile) => tile.row === hole.row + hole.rows && inColumns(tile));
+  if (total(left, "rows") === hole.rows) for (const tile of left) tile.columns += hole.columns;
+  else if (total(right, "rows") === hole.rows) {
+    for (const tile of right) {
+      tile.column = hole.column;
+      tile.columns += hole.columns;
+    }
+  } else if (total(above, "columns") === hole.columns) for (const tile of above) tile.rows += hole.rows;
+  else if (total(below, "columns") === hole.columns) {
+    for (const tile of below) {
+      tile.row = hole.row;
+      tile.rows += hole.rows;
+    }
+  }
+  const columnLines = usedLines(rest.map((tile) => [tile.column, tile.columns]));
+  const rowLines = usedLines(rest.map((tile) => [tile.row, tile.rows]));
+  const spans = rest.map((tile) => {
+    const column = columnLines.indexOf(tile.column) + 1;
+    const row = rowLines.indexOf(tile.row) + 1;
+    return {
+      columns: columnLines.indexOf(tile.column + tile.columns) + 1 - column,
+      rows: rowLines.indexOf(tile.row + tile.rows) + 1 - row,
+      pin: { column, row },
+    };
+  });
+  return { columns: Math.max(1, columnLines.length - 1), spans };
+}
+
+// 칸이 시작하거나 끝나는 선 번호만 작은 순으로
+function usedLines(ranges: [number, number][]): number[] {
+  return [...new Set(ranges.flatMap(([start, size]) => [start, start + size]))].sort((a, b) => a - b);
+}

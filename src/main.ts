@@ -30,6 +30,7 @@ import { fuzzyScore, Sidebar } from "./sidebar";
 import { installTooltips } from "./tooltip";
 import {
   autoColumns,
+  closeGap,
   type CellPosition,
   defaultLayout,
   effectiveColumns,
@@ -1538,9 +1539,16 @@ function removePane(pane: Pane, automatic = false): void {
     return;
   }
   const neighbor = state.panes[index - 1] ?? state.panes[index + 1];
+  const filled = state.layout.mode === "custom" ? closeGap(currentPlacements().placements, index) : null;
   transferTabs(pane, neighbor);
   detachPane(pane);
-  syncModeToCount();
+  if (state.panes.length === 1) state.layout.mode = "single";
+  else syncModeToCount();
+  if (filled && state.layout.mode === "custom") {
+    state.layout.customColumns = filled.columns;
+    state.layout.spans = filled.spans;
+    state.layout.customTracks = undefined;
+  }
   layoutPanes();
   scheduleSave();
 }
@@ -2347,6 +2355,12 @@ async function restoreSession(): Promise<void> {
   const active = state.panes[Math.min(Math.max(session.activePane, 0), state.panes.length - 1)];
   if (active) setActivePane(active);
   state.restoring = false;
+  // 저장하지 않는 탭(미리보기·새 문서)이나 지워진 파일만 있던 칸은 빈 채로 남기지 않는다
+  for (const pane of [...state.panes]) if (!pane.tabs.length) removePane(pane, true);
+  if (state.panes.length === 1 && state.layout.mode === "custom" && !state.layout.locked) {
+    state.layout.mode = "single";
+    layoutPanes();
+  }
 }
 
 /* ---------- 메뉴·단축키 ---------- */

@@ -497,7 +497,7 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
         .item(&menu_item(app, "open", "열기…", Some("CmdOrCtrl+O"))?)
         .item(&menu_item(app, "save", "저장", Some("CmdOrCtrl+S"))?)
         .item(&menu_item(app, "open-folder", "폴더 열기…", Some("CmdOrCtrl+Alt+O"))?)
-        .item(&menu_item(app, "quick-open", "빠른 열기…", Some("CmdOrCtrl+P"))?)
+        .item(&menu_item(app, "recent-files", "최근 연 파일…", Some("CmdOrCtrl+P"))?)
         .item(&menu_item(app, "close-folder", "폴더 닫기", None)?)
         .separator()
         .item(&menu_item(app, "reopen-closed", "닫은 탭 다시 열기", Some("CmdOrCtrl+Shift+T"))?)

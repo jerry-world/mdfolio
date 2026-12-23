@@ -9,6 +9,7 @@ import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./styles.css";
 import { applyDocumentTheme, DOC_THEMES, type DocTheme, documentStyleSheet, isDocTheme, type ResolvedTheme } from "./doc-styles";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor";
+import { recentFiles, rememberFile } from "./recent";
 import { checkForUpdates, type UpdateUi } from "./updater";
 import { Finder, type FindResult } from "./find";
 import { basename, dirname, isExternalUrl, isMarkdownPath, resolvePath } from "./paths";
@@ -178,7 +179,7 @@ const sidebar = new Sidebar(document.getElementById("sidebar") as HTMLElement, d
   treeOptions: () => ({ showHidden: settings.showHidden, ignored: ignoredFolderList(settings) }),
   hideMarkdownExtension: () => settings.hideMdExtension,
 }, IS_MAIN_WINDOW);
-const MAX_QUICK_OPEN_RESULTS = 50;
+const MAX_FILE_RESULTS = 50;
 
 function readThemeMode(): ThemeMode {
   const stored = localStorage.getItem(STORAGE.theme);
@@ -416,12 +417,21 @@ function findOpenTab(path: string): Tab | undefined {
 function makePermanent(pane: Pane, tab: Tab): void {
   if (!tab.preview) return;
   tab.preview = false;
+  noteOpened(tab.path);
   renderTabbar(pane);
   scheduleSave();
 }
 
+// 세션을 되살리며 다시 여는 파일은 최근 순서를 바꾸지 않는다. 미리보기만 한 파일도 넣지 않는다
+let recordOpened = false;
+
+function noteOpened(path: string): void {
+  if (recordOpened) rememberFile(path);
+}
+
 async function openFile(path: string, options: OpenOptions = {}): Promise<Tab> {
   const focus = options.focus !== false;
+  if (!options.preview) noteOpened(path);
   const existing = options.pane ? options.pane.tabs.find((tab) => tab.path === path) : findOpenTab(path);
   if (existing) {
     const pane = paneOfTab(existing)!;
@@ -671,6 +681,7 @@ async function saveUntitled(tab: Tab, text: string): Promise<boolean> {
   }
   tab.path = chosen;
   tab.untitled = null;
+  noteOpened(chosen);
   tab.savedText = text;
   void invoke("watch_file", { path: chosen }).catch(() => undefined);
   const pane = paneOfTab(tab);
@@ -2159,27 +2170,44 @@ async function handleOpenRequest(request: OpenRequest, pane?: Pane): Promise<voi
   if (request.files.length) await openFiles(request.files, pane);
 }
 
-function showQuickOpen(): void {
-  const candidates = sidebar.folder
-    ? sidebar.files()
-    : allTabs().map((tab) => ({ path: tab.path, name: basename(tab.path), relative: tab.path }));
-  if (!candidates.length) {
-    showToast("열린 폴더 없음");
-    return;
-  }
+interface FileCandidate {
+  path: string;
+  name: string;
+  directory: string;
+  /** 검색에 쓰는 글자 - 폴더 안 파일은 폴더 기준 경로, 밖의 파일은 이름만 */
+  search: string;
+}
+
+// 최근 연 파일 - 처음에는 최근 순으로 보이고, 이름을 치면 열린 폴더의 파일까지 함께 찾는다
+async function showRecentFiles(): Promise<void> {
+  const current = activeTab()?.path;
+  const paths = recentFiles().filter((path) => path !== current);
+  // 지워진 파일은 숨기기만 한다(외장 디스크처럼 잠깐 안 보이는 파일의 기록을 잃지 않게)
+  const exists = await Promise.all(paths.map((path) => invoke<boolean>("path_exists", { path }).catch(() => false)));
+  const recent: FileCandidate[] = paths
+    .filter((_, index) => exists[index])
+    .map((path) => ({ path, name: basename(path), directory: dirname(path), search: basename(path) }));
+  const folderFiles: FileCandidate[] = sidebar.files().map((file) => ({
+    path: file.path,
+    name: file.name,
+    directory: file.relative.slice(0, Math.max(0, file.relative.length - file.name.length - 1)),
+    search: file.relative,
+  }));
+  const inFolder = new Set(folderFiles.map((file) => file.path));
+  const searchable = [...recent.filter((file) => !inFolder.has(file.path)), ...folderFiles];
   const panel = document.createElement("div");
   panel.className = "overlay-panel";
   const input = document.createElement("input");
-  input.placeholder = sidebar.folder ? "파일 검색" : "탭 검색";
+  input.placeholder = sidebar.folder ? "최근 연 파일 - 입력하면 폴더에서도 찾기" : "최근 연 파일 검색";
   const list = document.createElement("div");
   panel.append(input, list);
-  let matches = candidates.slice(0, MAX_QUICK_OPEN_RESULTS);
+  let matches = recent;
   let selected = 0;
   const open = (index: number, inOtherPane: boolean) => {
     const match = matches[index];
     if (!match) return;
     closeOverlay();
-    void openFile(match.path, { pane: inOtherPane ? otherPane() : activePane() });
+    void openFile(match.path, inOtherPane ? { pane: otherPane() } : {});
   };
   const draw = () => {
     list.replaceChildren(
@@ -2190,25 +2218,31 @@ function showQuickOpen(): void {
         name.textContent = match.name;
         const hint = document.createElement("span");
         hint.className = "quick-hint";
-        hint.textContent = match.relative.slice(0, Math.max(0, match.relative.length - match.name.length - 1));
+        hint.textContent = match.directory;
         item.append(name, hint);
         item.title = match.path;
         item.addEventListener("click", (event) => open(index, IS_MAC ? event.metaKey : event.ctrlKey));
         return item;
       }),
     );
+    if (!matches.length) {
+      const empty = document.createElement("div");
+      empty.className = "recent-empty";
+      empty.textContent = input.value.trim() ? "찾은 파일 없음" : "최근 연 파일 없음";
+      list.append(empty);
+    }
     list.children[selected]?.scrollIntoView({ block: "nearest" });
   };
   input.addEventListener("input", () => {
     const query = input.value.trim();
     matches = query
-      ? candidates
-          .map((candidate) => ({ candidate, score: fuzzyScore(query, candidate.relative) }))
-          .filter((entry): entry is { candidate: (typeof candidates)[number]; score: number } => entry.score !== null)
+      ? searchable
+          .map((candidate) => ({ candidate, score: fuzzyScore(query, candidate.search) }))
+          .filter((entry): entry is { candidate: FileCandidate; score: number } => entry.score !== null)
           .sort((left, right) => right.score - left.score)
-          .slice(0, MAX_QUICK_OPEN_RESULTS)
+          .slice(0, MAX_FILE_RESULTS)
           .map((entry) => entry.candidate)
-      : candidates.slice(0, MAX_QUICK_OPEN_RESULTS);
+      : recent;
     selected = 0;
     draw();
   });
@@ -2327,7 +2361,7 @@ const MENU_ACTIONS: Record<string, () => void> = {
   "check-update": () => void checkForUpdates(UPDATE_UI, true),
   "move-tab-new-window": moveActiveTabToNewWindow,
   "open-folder": () => void showFolderDialog(),
-  "quick-open": showQuickOpen,
+  "recent-files": () => void showRecentFiles(),
   "close-folder": () => sidebar.close(),
   "toggle-sidebar": () => sidebar.toggle(),
   "reveal-in-sidebar": () => sidebar.reveal(activeTab()?.path),
@@ -2380,7 +2414,7 @@ const KEY_BINDINGS: KeyBinding[] = [
   { code: "KeyN", action: "new-window" },
   { code: "KeyN", shift: true, action: "move-tab-new-window" },
   { code: "KeyO", alt: true, action: "open-folder" },
-  { code: "KeyP", action: "quick-open" },
+  { code: "KeyP", action: "recent-files" },
   { code: "KeyB", action: "toggle-sidebar" },
   { code: "KeyE", shift: true, action: "reveal-in-sidebar" },
   { code: "F1", action: "focus-tree" },
@@ -2468,8 +2502,8 @@ darkQuery.addEventListener("change", () => {
 const TITLEBAR_ICONS = {
   sidebar:
     '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M6 2.5v11"/></svg>',
-  quickOpen:
-    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5l3.5 3.5"/></svg>',
+  recentFiles:
+    '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>',
   layout:
     '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><path d="M8 2.5v11M1.5 8h6.5"/></svg>',
   settings:
@@ -2478,12 +2512,12 @@ const TITLEBAR_ICONS = {
     '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true" fill="none" stroke="currentColor"><rect x="1.5" y="4.5" width="10" height="9" rx="1.5"/><path d="M4.5 4.5v-2h10v9h-3"/></svg>',
 };
 
-// 전역 기능(사이드바·빠른 열기·배치·새 창)은 칸마다가 아니라 창 맨 위 도구 줄에 둔다
+// 전역 기능(사이드바·최근 연 파일·배치·새 창)은 칸마다가 아니라 창 맨 위 도구 줄에 둔다
 function renderTitlebarActions(): void {
   const actions = document.getElementById("titlebar-actions") as HTMLDivElement;
   const items: [string, string, string, () => void][] = [
     ["titlebar-sidebar", TITLEBAR_ICONS.sidebar, `사이드바 (${formatKeys("Mod+B")})`, () => sidebar.toggle()],
-    ["titlebar-quick-open", TITLEBAR_ICONS.quickOpen, `빠른 열기 (${formatKeys("Mod+P")})`, showQuickOpen],
+    ["titlebar-recent-files", TITLEBAR_ICONS.recentFiles, `최근 연 파일 (${formatKeys("Mod+P")})`, () => void showRecentFiles()],
     ["titlebar-layout", TITLEBAR_ICONS.layout, `배치 (${formatKeys("Mod+Alt+L")})`, () => toggleLayoutPicker()],
     ["titlebar-new-window", TITLEBAR_ICONS.newWindow, `새 창 (${formatKeys("Mod+N")})`, () => void openNewWindow([])],
     ["titlebar-settings", TITLEBAR_ICONS.settings, `설정 (${formatKeys("Mod+,")})`, () => showSettings()],
@@ -3010,6 +3044,8 @@ async function start(): Promise<void> {
   layoutShape = null;
   forgetStaleTracks();
   trackShapeChanges = true;
+  recordOpened = true;
+  if (!recentFiles().length) for (const tab of allTabs()) if (!tab.untitled) noteOpened(tab.path);
 
   // 메뉴·열기 요청·폴더 변경은 이 창 앞으로 온 것만 받는다(다른 창으로 간 것까지 받지 않게 창 단위로 듣는다)
   await currentWindow.listen<OpenRequest>("open-request", (event) => void handleOpenRequest(event.payload));

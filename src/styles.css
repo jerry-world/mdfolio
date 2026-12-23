@@ -95,7 +95,7 @@ body.platform-mac #titlebar { padding-left: 80px; }
 .overlay-panel table { width: 100%; border-collapse: collapse; }
 .overlay-panel td { padding: 4px 6px; }
 .overlay-panel td:first-child { width: 45%; white-space: nowrap; }
-/* 목차·빠른 열기 맨 위 입력칸에만 - 설정 창 안의 체크박스·입력칸까지 꽉 차게 늘어나던 문제 */
+/* 목차·최근 연 파일 맨 위 입력칸에만 - 설정 창 안의 체크박스·입력칸까지 꽉 차게 늘어나던 문제 */
 .overlay-panel > input { width: 100%; padding: 7px 10px; border: 1px solid var(--chrome-border); border-radius: 6px; background: var(--chrome-bg); color: inherit; font: inherit; outline: none; margin-bottom: 8px; }
 .outline-item { padding: 5px 8px; border-radius: 6px; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .outline-item.selected { background: var(--accent); color: #fff; }
@@ -124,7 +124,9 @@ body.platform-mac #titlebar { padding-left: 80px; }
 .tree-row.folder { color: var(--tab-active-text); }
 .tree-caret { width: 12px; flex: 0 0 12px; font-size: 10px; color: var(--muted); }
 .tree-label { overflow: hidden; text-overflow: ellipsis; }
+.recent-empty { padding: 8px 6px; color: var(--muted); }
 .tree-hint, .quick-hint { margin-left: 8px; color: var(--muted); font-size: 11px; overflow: hidden; text-overflow: ellipsis; }
+.outline-item.selected .quick-hint, .outline-item:hover .quick-hint { color: inherit; opacity: 0.8; }
 .sidebar-empty { padding: 16px 14px; color: var(--muted); line-height: 1.5; }
 .sidebar-empty[hidden] { display: none; }
 .sidebar-empty button { border: 1px solid var(--chrome-border); background: var(--overlay-bg); color: var(--overlay-text); border-radius: 8px; padding: 6px 12px; font: inherit; cursor: pointer; }

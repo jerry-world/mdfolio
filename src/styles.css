@@ -138,7 +138,7 @@ body.platform-mac #titlebar { padding-left: 80px; }
 
 /* 배치를 바꾸는 동안 문서 글자 선택·끌기를 막는다 */
 body.layout-editing { user-select: none; -webkit-user-select: none; cursor: grabbing; }
-body.layout-editing .doc-host { pointer-events: none; user-select: none; -webkit-user-select: none; }
+body.layout-editing .doc-host, body.layout-editing .editor-host, body.layout-editing .cm-content { pointer-events: none; user-select: none; -webkit-user-select: none; }
 
 .gutter-layer { position: absolute; inset: 0; pointer-events: none; z-index: 8; }
 .gutter { position: absolute; pointer-events: auto; background: transparent; }
@@ -235,3 +235,10 @@ body.layout-editing .pane-actions .pane-grip { cursor: grabbing; }
 .editor-host[hidden] { display: none; }
 .editor-host .cm-editor { height: 100%; }
 .pane-actions .edit-toggle.on { background: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--tab-active-text); }
+.jb-row-docTheme { align-items: start; grid-template-columns: 1fr; row-gap: 6px; }
+.theme-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; }
+.theme-card { display: flex; flex-direction: column; gap: 5px; padding: 4px; border: 2px solid transparent; border-radius: 9px; background: transparent; color: var(--overlay-text); font: inherit; font-size: 12px; cursor: pointer; }
+.theme-card:hover { background: color-mix(in srgb, var(--tab-text) 12%, transparent); }
+.theme-card[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.theme-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.theme-preview { width: 100%; height: 150px; overflow: hidden; border: 1px solid var(--chrome-border); border-radius: 5px; text-align: left; font-weight: 400; pointer-events: none; }

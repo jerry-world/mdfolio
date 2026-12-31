@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { autoColumns, closeGap, defaultLayout, effectiveColumns, emptyCells, modeForCount, moveItemTo, packTiles, restoreLayout, trackRatios } from "./layout";
+import { autoColumns, closeGap, defaultLayout, effectiveColumns, emptyCells, insertRowBelow, modeForCount, moveItemTo, packTiles, restoreLayout, trackRatios } from "./layout";
 
 describe("modeForCount", () => {
   it("follows the pane count for preset layouts", () => {
@@ -149,5 +149,30 @@ describe("closeGap", () => {
     const { columns, spans } = closeGap([tile(1, 1, 1, 2), tile(2, 1), tile(2, 2)], 0);
     expect(columns).toBe(1);
     expect(spans.map((span) => span.pin?.row)).toEqual([1, 2]);
+  });
+});
+
+describe("insertRowBelow", () => {
+  const filled = (placements: Parameters<typeof insertRowBelow>[0], target: number, columns: number) => {
+    const { spans, newSpan } = insertRowBelow(placements, target);
+    const packed = packTiles([...spans, newSpan], columns);
+    return { ...packed, empty: emptyCells(packed.placements, packed.rows, columns) };
+  };
+  const tile = (column: number, row: number, columns = 1, rows = 1) => ({ column, row, columns, rows });
+
+  it("stretches the neighbouring column so no empty cell is left", () => {
+    const result = filled([tile(1, 1), tile(2, 1)], 1, 2);
+    expect(result.placements).toEqual([tile(1, 1, 1, 2), tile(2, 1), tile(2, 2)]);
+    expect(result.empty).toEqual([]);
+  });
+
+  it("pushes the tiles below down and keeps the grid full", () => {
+    const result = filled([tile(1, 1), tile(2, 1), tile(1, 2), tile(2, 2)], 0, 2);
+    expect(result.placements).toEqual([tile(1, 1), tile(2, 1, 1, 2), tile(1, 3), tile(2, 3), tile(1, 2)]);
+    expect(result.empty).toEqual([]);
+  });
+
+  it("gives the new tile the width of a wide target", () => {
+    expect(insertRowBelow([tile(1, 1, 2)], 0).newSpan).toEqual({ columns: 2, rows: 1, pin: { column: 1, row: 2 } });
   });
 });

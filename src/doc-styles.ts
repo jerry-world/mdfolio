@@ -74,7 +74,7 @@ export function resolveColorScheme(css: string, theme: ResolvedTheme): string {
 const EXTRA_STYLES = `
 :host([data-no-select]) .doc, :host([data-no-select]) .doc * { user-select: none; -webkit-user-select: none; }
 :host { display: block; background: var(--doc-bg); }
-.doc { box-sizing: border-box; max-width: var(--doc-max-width, 860px); margin: 0 auto; font-family: var(--doc-font-family, inherit); zoom: var(--doc-zoom, 1); padding: 8px 28px 80px; word-break: keep-all; overflow-wrap: anywhere; }
+.doc { box-sizing: border-box; max-width: var(--doc-max-width, 860px); margin: 0 auto; font-family: var(--doc-font-family, inherit); zoom: var(--doc-zoom, 1); will-change: transform; padding: 8px 28px 80px; word-break: keep-all; overflow-wrap: anywhere; }
 .doc img { max-width: 100%; }
 .doc table { display: block; overflow-x: auto; }
 .doc pre code { white-space: var(--code-white-space, pre); }
@@ -124,11 +124,11 @@ export function documentStyleSheet(): CSSStyleSheet {
 const FALLBACK_BACKGROUND: Record<ResolvedTheme, string> = { light: "#ffffff", dark: "#1e1e22" };
 
 // 테마마다 배경색이 달라, 숨긴 시험용 문서를 그려 실제 배경색을 잰 뒤 칸 배경(--doc-bg)으로 쓴다
-function measureBackground(theme: ResolvedTheme): string {
+function measureBackground(theme: ResolvedTheme, target: CSSStyleSheet = sheet): string {
   const probe = document.createElement("div");
   probe.style.cssText = "position:absolute;left:-9999px;top:0;width:10px;height:10px;visibility:hidden";
   const root = probe.attachShadow({ mode: "open" });
-  root.adoptedStyleSheets = [sheet];
+  root.adoptedStyleSheets = [target];
   const doc = document.createElement("div");
   doc.className = "doc markdown-body";
   root.append(doc);
@@ -142,4 +142,19 @@ function measureBackground(theme: ResolvedTheme): string {
 export function applyDocumentTheme(theme: ResolvedTheme, docTheme: DocTheme): void {
   sheet.replaceSync(buildDocumentCss(theme, docTheme));
   document.documentElement.style.setProperty("--doc-bg", measureBackground(theme));
+}
+
+const previews = new Map<string, { sheet: CSSStyleSheet; background: string }>();
+
+// 설정 창 미리보기용 - 지금 문서에 적용된 스타일은 건드리지 않는다
+export function previewStyle(theme: ResolvedTheme, docTheme: DocTheme): { sheet: CSSStyleSheet; background: string } {
+  const key = `${theme}:${docTheme}`;
+  let preview = previews.get(key);
+  if (!preview) {
+    const target = new CSSStyleSheet();
+    target.replaceSync(buildDocumentCss(theme, docTheme));
+    preview = { sheet: target, background: measureBackground(theme, target) };
+    previews.set(key, preview);
+  }
+  return preview;
 }

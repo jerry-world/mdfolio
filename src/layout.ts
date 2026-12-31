@@ -252,3 +252,15 @@ export function closeGap(placements: Placement[], removed: number): { columns: n
 function usedLines(ranges: [number, number][]): number[] {
   return [...new Set(ranges.flatMap(([start, size]) => [start, start + size]))].sort((a, b) => a - b);
 }
+
+// 대상 칸 바로 아래에 같은 폭의 줄을 끼운다. 옆 열의 칸은 그 줄만큼 길어져 빈자리가 생기지 않는다
+export function insertRowBelow(placements: Placement[], targetIndex: number): { spans: TileSpan[]; newSpan: TileSpan } {
+  const target = placements[targetIndex];
+  const line = target.row + target.rows;
+  const spans = placements.map((tile, index) => {
+    const end = tile.row + tile.rows;
+    const grows = index !== targetIndex && tile.row < line && end >= line;
+    return { columns: tile.columns, rows: tile.rows + (grows ? 1 : 0), pin: { column: tile.column, row: tile.row >= line ? tile.row + 1 : tile.row } };
+  });
+  return { spans, newSpan: { columns: target.columns, rows: 1, pin: { column: target.column, row: line } } };
+}

@@ -7,8 +7,9 @@ import { resolveResource } from "@tauri-apps/api/path";
 import { ask, message, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./styles.css";
-import { applyDocumentTheme, DOC_THEMES, type DocTheme, documentStyleSheet, isDocTheme, type ResolvedTheme } from "./doc-styles";
+import { applyDocumentTheme, DOC_THEMES, previewStyle, type DocTheme, documentStyleSheet, isDocTheme, type ResolvedTheme } from "./doc-styles";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor";
+import { DEFAULT_ZOOM, gestureZoomFactor, MAX_ZOOM, MIN_ZOOM, parseZoom, pinchZoom, stepZoom, wheelZoomFactor, ZOOM_STEPS } from "./zoom";
 import { recentFiles, rememberFile } from "./recent";
 import { checkForUpdates, type UpdateUi } from "./updater";
 import { Finder, type FindResult } from "./find";
@@ -31,6 +32,7 @@ import { installTooltips } from "./tooltip";
 import {
   autoColumns,
   closeGap,
+  insertRowBelow,
   type CellPosition,
   defaultLayout,
   effectiveColumns,
@@ -130,17 +132,18 @@ const MAX_CLOSED = 30;
 const DRAG_THRESHOLD = 5;
 const EDGE_ZONE_PX = 56;
 const EDGE_ZONE_MAX_RATIO = 0.15;
+const BOTTOM_ZONE_RATIO = 0.3;
+const WHEEL_PINCH_END_MS = 180;
+const PINCH_LAYOUT_BUDGET_MS = 10;
 // 끌기를 막 시작했을 때 칸 윗부분을 스치기만 해도 배치가 바뀌어 보이지 않게, 이만큼 움직이기 전에는 칸을 넣는 미리보기를 하지 않는다
 const LAYOUT_PREVIEW_MIN_DRAG_PX = 24;
 const RELOAD_DEBOUNCE_MS = 120;
 const SAVE_DEBOUNCE_MS = 400;
 const MIN_PANE_SIZE = 160;
-const ZOOM_STEPS = [0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.2, 1.33, 1.5, 1.75, 2];
-const DEFAULT_ZOOM_INDEX = ZOOM_STEPS.indexOf(1);
 const THEME_ORDER: ThemeMode[] = ["auto", "light", "dark"];
 const THEME_LABELS: Record<ThemeMode, string> = { auto: "시스템", light: "라이트", dark: "다크" };
 const OPEN_FILTER_EXTENSIONS = ["md", "markdown", "mdown", "mkd", "mdx", "txt"];
-const STORAGE = { session: "mdfolio.session", theme: "mdfolio.theme", zoom: "mdfolio.zoom" };
+const STORAGE = { session: "mdfolio.session", theme: "mdfolio.theme", zoom: "mdfolio.zoomLevel", legacyZoom: "mdfolio.zoom" };
 const currentWindow = getCurrentWebviewWindow();
 const IS_MAIN_WINDOW = currentWindow.label === "main";
 // 탭·배치는 창마다 따로 저장한다. 앱을 다시 켜면 첫 창(main)만 복원한다
@@ -159,7 +162,7 @@ const state = {
   layout: defaultLayout() as LayoutState,
   closed: [] as string[],
   themeMode: readThemeMode(),
-  zoomIndex: readZoomIndex(),
+  zoom: readZoom(),
   restoring: false,
   layingOut: false,
 };
@@ -187,11 +190,8 @@ function readThemeMode(): ThemeMode {
   return THEME_ORDER.includes(stored as ThemeMode) ? (stored as ThemeMode) : "auto";
 }
 
-function readZoomIndex(): number {
-  const stored = Number(localStorage.getItem(STORAGE.zoom));
-  return Number.isInteger(stored) && stored >= 0 && stored < ZOOM_STEPS.length && localStorage.getItem(STORAGE.zoom) !== null
-    ? stored
-    : DEFAULT_ZOOM_INDEX;
+function readZoom(): number {
+  return parseZoom(localStorage.getItem(STORAGE.zoom), localStorage.getItem(STORAGE.legacyZoom));
 }
 
 function escapeHtml(text: string): string {
@@ -269,17 +269,162 @@ function cycleTheme(): void {
   setThemeMode(THEME_ORDER[(THEME_ORDER.indexOf(state.themeMode) + 1) % THEME_ORDER.length]);
 }
 
+let zoomSaveTimer: number | undefined;
+
 function applyZoom(announce: boolean): void {
-  const zoom = ZOOM_STEPS[state.zoomIndex];
-  document.documentElement.style.setProperty("--doc-zoom", String(zoom));
-  localStorage.setItem(STORAGE.zoom, String(state.zoomIndex));
-  if (announce) showToast(`확대 ${Math.round(zoom * 100)}%`);
+  document.documentElement.style.setProperty("--doc-zoom", String(state.zoom));
+  // 핀치하는 동안 매번 저장하면 다른 창까지 계속 따라 그리므로 멈춘 뒤에 저장한다
+  window.clearTimeout(zoomSaveTimer);
+  zoomSaveTimer = window.setTimeout(() => localStorage.setItem(STORAGE.zoom, String(state.zoom)), 200);
+  if (announce) showToast(`확대 ${Math.round(state.zoom * 100)}%`);
 }
 
 function changeZoom(delta: number | "reset"): void {
-  state.zoomIndex =
-    delta === "reset" ? DEFAULT_ZOOM_INDEX : Math.min(ZOOM_STEPS.length - 1, Math.max(0, state.zoomIndex + delta));
+  state.zoom = delta === "reset" ? DEFAULT_ZOOM : stepZoom(state.zoom, delta);
   applyZoom(true);
+}
+
+// 예전 WebKit 은 zoom 이 걸린 요소의 위치를 배율로 나눈 값으로 돌려준다. 한 번 재서 화면 좌표로 되돌린다
+let zoomedRectsAreLocal: boolean | null = null;
+
+function screenRect(element: Element): { top: number; left: number; width: number; height: number } {
+  if (zoomedRectsAreLocal === null) {
+    const probe = document.createElement("div");
+    probe.style.cssText = "position:absolute;visibility:hidden;zoom:2";
+    const inner = document.createElement("div");
+    inner.style.cssText = "width:10px;height:10px";
+    probe.append(inner);
+    document.body.append(probe);
+    zoomedRectsAreLocal = inner.getBoundingClientRect().width < 15;
+    probe.remove();
+  }
+  const scale = zoomedRectsAreLocal ? (pinch?.shown ?? state.zoom) : 1;
+  const rect = element.getBoundingClientRect();
+  return { top: rect.top * scale, left: rect.left * scale, width: rect.width * scale, height: rect.height * scale };
+}
+
+// 핀치를 시작한 자리의 글자가 배율이 바뀌어도 그 자리에 있게, 바뀐 뒤 부를 함수를 돌려준다
+function anchorZoom(x: number, y: number): () => void {
+  const pane = paneFromElement(document.elementFromPoint(x, y));
+  const tab = pane && activeTabOf(pane);
+  if (!tab) return () => undefined;
+  if (tab.mode === "edit" && tab.editor) return tab.editor.anchorAt(x, y);
+  const hit = tab.root.elementFromPoint(x, y);
+  const element = hit && hit !== tab.host && tab.doc.contains(hit) ? hit : tab.doc;
+  const before = screenRect(element);
+  const ratioX = before.width ? (x - before.left) / before.width : 0;
+  const ratioY = before.height ? (y - before.top) / before.height : 0;
+  return () => {
+    const after = screenRect(element);
+    tab.host.scrollTop += after.top + after.height * ratioY - y;
+    tab.host.scrollLeft += after.left + after.width * ratioX - x;
+  };
+}
+
+interface Pinch {
+  base: number;
+  target: number;
+  /** 지금 글줄이 배치된 배율. live 가 아니면 target 과의 차이를 transform 으로 늘려 보여 준다 */
+  shown: number;
+  live: boolean;
+  slowFrames: number;
+  frame: number;
+  view: HTMLElement | null;
+  y: number;
+  restore: () => void;
+}
+let pinch: Pinch | null = null;
+let wheelPinchTimer: number | undefined;
+
+function startPinch(x: number, y: number): void {
+  endPinch();
+  const pane = paneFromElement(document.elementFromPoint(x, y));
+  const tab = pane && activeTabOf(pane);
+  const editor = tab?.mode === "edit" ? tab.editor : null;
+  pinch = { base: state.zoom, target: state.zoom, shown: state.zoom, live: true, slowFrames: 0, frame: 0, view: editor?.element ?? tab?.doc ?? null, y, restore: anchorZoom(x, y) };
+}
+
+// 문서는 CSS 의 will-change 로 늘 자기 레이어에 둔다 - 핀치 도중에 레이어를 새로 만들면 WebKit 이 옛 그림을 지우지 않아 뒤에 겹쳐 보인다.
+// 손을 뗐을 때의 왼쪽 끝(본문 폭이 정해진 문서는 가운데 정렬)에 맞춰 늘려, 다시 배치될 때 옆으로 튀지 않게 한다
+function stretchView({ view, shown, target, y }: Pinch): void {
+  if (!view) return;
+  if (!view.style.transform) {
+    const rect = screenRect(view);
+    view.style.transformOrigin = `0 ${((y - rect.top) / rect.height) * 100}%`;
+  }
+  const available = (view.getRootNode() as ShadowRoot).host.clientWidth;
+  const maxWidth = Number.parseFloat(getComputedStyle(view).maxWidth) || Infinity;
+  const widthAt = (zoom: number) => Math.min(available, maxWidth * zoom);
+  const shift = ((widthAt(shown) - widthAt(target)) / 2 / widthAt(shown)) * 100;
+  view.style.transform = `translateX(${shift}%) scale(${target / shown})`;
+}
+
+function drawPinch(): void {
+  if (!pinch) return;
+  pinch.frame = 0;
+  showToast(`확대 ${Math.round(pinch.target * 100)}%`);
+  if (!pinch.live) {
+    stretchView(pinch);
+    return;
+  }
+  const startedAt = performance.now();
+  pinch.view?.style.setProperty("--doc-zoom", String(pinch.target));
+  pinch.shown = pinch.target;
+  pinch.restore();
+  // 긴 문서는 매 프레임 다시 배치하면 끊기므로 여기서부터는 그려진 화면을 늘리기만 한다. 첫 프레임만 느린 경우가 많아 연달아 느릴 때만 바꾼다
+  pinch.slowFrames = performance.now() - startedAt > PINCH_LAYOUT_BUDGET_MS ? pinch.slowFrames + 1 : 0;
+  // 편집기는 보이는 줄만 그려 가볍고, 늘리면 편집 화면 밖의 바탕이 드러나므로 늘 다시 배치한다
+  if (pinch.slowFrames >= 2 && pinch.view?.classList.contains("doc")) pinch.live = false;
+}
+
+function pinchTo(zoom: number): void {
+  if (!pinch) return;
+  pinch.target = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+  pinch.frame ||= requestAnimationFrame(drawPinch);
+}
+
+function endPinch(): void {
+  window.clearTimeout(wheelPinchTimer);
+  wheelPinchTimer = undefined;
+  if (!pinch) return;
+  const { base, target, frame, view, restore } = pinch;
+  pinch = null;
+  cancelAnimationFrame(frame);
+  if (view) for (const property of ["transform", "transform-origin", "--doc-zoom"]) view.style.removeProperty(property);
+  if (target === base) return;
+  state.zoom = pinchZoom(target);
+  applyZoom(true);
+  restore();
+}
+
+// 맥 웹뷰는 핀치를 gesture 이벤트로, 크롬 계열(Windows)은 Ctrl 이 눌린 wheel 로 보낸다
+function installPinchZoom(): void {
+  type GestureEvent = MouseEvent & { scale: number };
+  panesElement.addEventListener("gesturestart", (event) => {
+    event.preventDefault();
+    startPinch((event as GestureEvent).clientX, (event as GestureEvent).clientY);
+  });
+  panesElement.addEventListener("gesturechange", (event) => {
+    event.preventDefault();
+    if (pinch) pinchTo(pinch.base * gestureZoomFactor((event as GestureEvent).scale));
+  });
+  // 손을 떼는 순간 포인터가 문서 밖에 있어도 마무리되게 창에서 받는다
+  window.addEventListener("gestureend", (event) => {
+    event.preventDefault();
+    endPinch();
+  });
+  panesElement.addEventListener(
+    "wheel",
+    (event) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      if (wheelPinchTimer === undefined) startPinch(event.clientX, event.clientY);
+      window.clearTimeout(wheelPinchTimer);
+      wheelPinchTimer = window.setTimeout(endPinch, WHEEL_PINCH_END_MS);
+      if (pinch) pinchTo(pinch.target * wheelZoomFactor(event.deltaY));
+    },
+    { passive: false, capture: true },
+  );
 }
 
 /* ---------- 문서 렌더링 ---------- */
@@ -1073,13 +1218,8 @@ function planInsert(reference: Pane, side: PaneSide, axis: "horizontal" | "verti
     });
     return { columns: columns + 1, spans, newSpan: { columns: 1, rows: 1, pin: { column: insertColumn, row: target.row } }, index };
   }
-  const insertRow = side === "after" ? target.row + target.rows : target.row;
-  const spans = placements.map((placement) => {
-    const span = pinned(placement);
-    if (placement.column === target.column && placement.row >= insertRow) span.pin!.row += 1;
-    return span;
-  });
-  return { columns, spans, newSpan: { columns: 1, rows: 1, pin: { column: target.column, row: insertRow } }, index };
+  const { spans, newSpan } = insertRowBelow(placements, targetIndex);
+  return { columns, spans, newSpan, index };
 }
 
 // 탭을 칸 가장자리로 끌어 놓았을 때 - 고정 배치였으면 사용자 지정(열 수 자동)으로 넘어가 순서대로 가로로 붙고, 줄이 차면 세로로 늘어난다
@@ -1746,10 +1886,10 @@ function findDropTarget(x: number, y: number, source?: Pane): DropTarget | null 
   if (!element.closest(".content")) return null;
   if (state.layout.locked || state.panes.length >= MAX_PANES) return { kind: "pane", pane };
   if (pane === source && pane.tabs.length === 1) return { kind: "pane", pane };
-  // 칸 바깥쪽 끝의 좁은 띠에서만 칸을 늘린다 - 왼쪽·오른쪽은 열, 아래는 줄. 위쪽은 탭을 잡자마자 지나가는 곳이라 쓰지 않는다
+  // 칸 끝에서만 칸을 늘린다 - 왼쪽·오른쪽 좁은 띠는 열, 아래쪽 30%는 줄. 위쪽은 탭을 잡자마자 지나가는 곳이라 쓰지 않는다
   const rect = pane.content.getBoundingClientRect();
   const horizontalZone = Math.min(EDGE_ZONE_PX, rect.width * EDGE_ZONE_MAX_RATIO);
-  const verticalZone = Math.min(EDGE_ZONE_PX, rect.height * EDGE_ZONE_MAX_RATIO);
+  const verticalZone = rect.height * BOTTOM_ZONE_RATIO;
   const edges = [
     { side: "before" as const, axis: "horizontal" as const, distance: (x - rect.left) / horizontalZone },
     { side: "after" as const, axis: "horizontal" as const, distance: (rect.right - x) / horizontalZone },
@@ -1784,7 +1924,7 @@ interface DropSession {
 function createDropSession(source?: Pane): DropSession {
   let target: DropTarget | null = null;
   let targetKey = "";
-  let changedAt = 0;
+  let pending: { key: string; target: DropTarget | null; timer: number } | null = null;
   const placeholder = document.createElement("div");
   placeholder.className = "pane-placeholder";
   placeholder.textContent = "새 칸";
@@ -1813,26 +1953,54 @@ function createDropSession(source?: Pane): DropSession {
     animateGrid(() => applyGrid({ elements, spans, custom: true, columns }));
   };
 
+  const commit = (next: DropTarget | null) => {
+    target = next;
+    targetKey = dropTargetKey(next);
+    clearDropMarkers();
+    if (target?.kind === "tab") target.marker.classList.add(target.side === "before" ? "drop-before" : "drop-after");
+    else if (target?.kind === "end") target.pane.tabbar.classList.add("drop-end");
+    else if (target?.kind === "pane") showDropZone(target.pane, null);
+    showPreview(target);
+  };
+  const cancelPending = () => {
+    window.clearTimeout(pending?.timer);
+    pending = null;
+  };
+
   return {
     update(x, y, allowLayoutChange = true) {
       let next = findDropTarget(x, y, source);
-      if (next === undefined) return;
+      if (next === undefined) {
+        cancelPending();
+        return;
+      }
       if (next && changesLayout(next) && !allowLayoutChange) next = next.kind === "insert" ? { kind: "pane", pane: next.pane } : null;
       const key = dropTargetKey(next);
-      if (key === targetKey) return;
-      // 미리보기로 칸이 움직인 직후에는 포인터 아래가 바뀌어 판정이 오가므로 잠깐 기다린다
-      const now = performance.now();
-      if ((changesLayout(next) || changesLayout(target)) && now - changedAt < PREVIEW_SETTLE_MS) return;
-      target = next;
-      targetKey = key;
-      changedAt = now;
-      clearDropMarkers();
-      if (target?.kind === "tab") target.marker.classList.add(target.side === "before" ? "drop-before" : "drop-after");
-      else if (target?.kind === "end") target.pane.tabbar.classList.add("drop-end");
-      else if (target?.kind === "pane") showDropZone(target.pane, null);
-      showPreview(target);
+      if (key === targetKey) {
+        cancelPending();
+        return;
+      }
+      if (!changesLayout(next) && !changesLayout(target)) {
+        cancelPending();
+        commit(next);
+        return;
+      }
+      // 칸을 여닫는 판정은 잠깐 머물렀을 때만 반영한다 - 지나가는 길의 칸 경계마다 배치가 출렁이지 않고, 멈춘 자리는 놓치지 않게
+      if (pending?.key === key) return;
+      cancelPending();
+      const settled = next;
+      pending = {
+        key,
+        target: settled,
+        timer: window.setTimeout(() => {
+          pending = null;
+          commit(settled);
+        }, PREVIEW_SETTLE_MS),
+      };
     },
     finish() {
+      if (pending) target = pending.target;
+      cancelPending();
       clearDropMarkers();
       const hadPreview = placeholder.isConnected;
       placeholder.remove();
@@ -1873,19 +2041,28 @@ function dragToPanes(event: PointerEvent, options: DragToPanesOptions): void {
     session?.update(moveEvent.clientX, moveEvent.clientY, distance >= LAYOUT_PREVIEW_MIN_DRAG_PX);
   };
 
-  const onUp = () => {
+  const preventNative = (nativeEvent: Event) => nativeEvent.preventDefault();
+  const onUp = (upEvent: PointerEvent) => {
     window.removeEventListener("pointermove", onMove);
     window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointercancel", onUp);
+    window.removeEventListener("selectstart", preventNative, true);
+    window.removeEventListener("dragstart", preventNative, true);
     if (!ghost || !session) return;
     ghost.remove();
     const dropped = session.finish();
-    if (dropped) {
+    if (upEvent.type === "pointercancel") applyGrid();
+    else if (dropped) {
       options.onDrop(dropped);
       applyGrid();
     }
   };
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointercancel", onUp);
+  // 탭을 끄는 동안 글자 선택이나 브라우저 기본 끌기가 시작되면 놓을 곳 판정이 끊긴다
+  window.addEventListener("selectstart", preventNative, true);
+  window.addEventListener("dragstart", preventNative, true);
 }
 
 function startTabDrag(event: PointerEvent, pane: Pane, tab: Tab): void {
@@ -2573,7 +2750,7 @@ function applySettingsChange(previous: Settings): void {
 
 interface SettingsDraft extends Settings {
   themeMode: ThemeMode;
-  zoomIndex: number;
+  zoom: number;
 }
 type DraftKey = keyof SettingsDraft;
 
@@ -2581,6 +2758,7 @@ type FieldSpec =
   | { kind: "checkbox"; key: DraftKey; label: string; help?: string }
   | { kind: "select"; key: DraftKey; label: string; help?: string; options: [string, string][] }
   | { kind: "text"; key: DraftKey; label: string; help?: string; placeholder?: string }
+  | { kind: "docTheme"; key: "docTheme"; label: string; help?: string }
   | { kind: "custom"; label: string; help?: string; render: () => HTMLElement };
 
 interface GroupSpec {
@@ -2595,15 +2773,15 @@ interface PageSpec {
 }
 
 function currentDraft(): SettingsDraft {
-  return { ...settings, themeMode: state.themeMode, zoomIndex: state.zoomIndex };
+  return { ...settings, themeMode: state.themeMode, zoom: state.zoom };
 }
 
 function defaultDraft(): SettingsDraft {
-  return { ...DEFAULT_SETTINGS, themeMode: "auto", zoomIndex: DEFAULT_ZOOM_INDEX };
+  return { ...DEFAULT_SETTINGS, themeMode: "auto", zoom: DEFAULT_ZOOM };
 }
 
 function applyDraft(draft: SettingsDraft): void {
-  const { themeMode, zoomIndex, ...rest } = draft;
+  const { themeMode, zoom, ...rest } = draft;
   const previous = settings;
   settings = rest;
   saveSettings(settings);
@@ -2613,8 +2791,8 @@ function applyDraft(draft: SettingsDraft): void {
     localStorage.setItem(STORAGE.theme, themeMode);
     applyTheme(true);
   }
-  if (zoomIndex !== state.zoomIndex) {
-    state.zoomIndex = zoomIndex;
+  if (zoom !== state.zoom) {
+    state.zoom = zoom;
     applyZoom(false);
   }
 }
@@ -2745,19 +2923,22 @@ function settingsPages(): PageSpec[] {
       groups: [
         {
           title: "테마",
-          fields: [{ kind: "select", key: "themeMode", label: "테마", options: THEME_ORDER.map((mode) => [mode, THEME_LABELS[mode]]) }],
+          fields: [
+            { kind: "select", key: "themeMode", label: "테마", options: THEME_ORDER.map((mode) => [mode, THEME_LABELS[mode]]) },
+            { kind: "docTheme", key: "docTheme", label: "문서 테마" },
+          ],
         },
         {
           title: "글자",
           fields: [
             {
               kind: "select",
-              key: "zoomIndex",
+              key: "zoom",
               label: "글자 크기",
-              options: ZOOM_STEPS.map((zoom, index) => [String(index), `${Math.round(zoom * 100)}%`]),
+              // 핀치로 맞춘 배율은 단계에 없을 수 있어 함께 넣는다
+              options: [...new Set([...ZOOM_STEPS, state.zoom])].sort((left, right) => left - right).map((zoom) => [String(zoom), `${Math.round(zoom * 100)}%`]),
             },
             { kind: "select", key: "docFont", label: "본문 글꼴", options: Object.entries(DOC_FONTS).map(([key, font]) => [key, font.label]) },
-            { kind: "select", key: "docTheme", label: "문서 테마", options: Object.entries(DOC_THEMES).map(([key, theme]) => [key, theme.label]) },
           ],
         },
       ],
@@ -2818,6 +2999,46 @@ function settingsPages(): PageSpec[] {
       ],
     },
   ];
+}
+
+const THEME_SAMPLE = `<h2>제목</h2>
+<p>본문과 <strong>굵은 글씨</strong>, <a href="#">링크</a>, <code>code</code></p>
+<blockquote><p>인용문</p></blockquote>
+<ul><li>목록</li></ul>
+<pre class="hljs"><code><span class="hljs-keyword">const</span> x = <span class="hljs-number">1</span>;</code></pre>`;
+const THEME_CARD_SCALE = 0.55;
+
+// 문서 테마를 실제로 그린 작은 문서로 보여 주고 눌러서 고른다. 아직 적용하지 않은 밝기·글꼴·글자 크기도 반영한다
+function docThemeCards(draft: SettingsDraft, onPick: (theme: DocTheme) => void): HTMLElement {
+  const scheme: ResolvedTheme = draft.themeMode === "auto" ? (darkQuery.matches ? "dark" : "light") : draft.themeMode;
+  const grid = document.createElement("div");
+  grid.className = "theme-cards";
+  for (const [key, theme] of Object.entries(DOC_THEMES) as [DocTheme, { label: string }][]) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "theme-card";
+    card.dataset.theme = key;
+    card.setAttribute("aria-pressed", String(draft.docTheme === key));
+    const preview = document.createElement("div");
+    preview.className = "theme-preview";
+    preview.inert = true;
+    const { sheet, background } = previewStyle(scheme, key);
+    preview.style.setProperty("--doc-bg", background);
+    preview.style.setProperty("--doc-zoom", String(draft.zoom * THEME_CARD_SCALE));
+    preview.style.setProperty("--doc-font-family", DOC_FONTS[draft.docFont].css);
+    const root = preview.attachShadow({ mode: "open" });
+    root.adoptedStyleSheets = [sheet];
+    const doc = document.createElement("div");
+    doc.className = "doc markdown-body";
+    doc.innerHTML = THEME_SAMPLE;
+    root.append(doc);
+    const name = document.createElement("span");
+    name.textContent = theme.label;
+    card.append(preview, name);
+    card.addEventListener("click", () => onPick(key));
+    grid.append(card);
+  }
+  return grid;
 }
 
 function searchText(group: GroupSpec, field: FieldSpec): string {
@@ -2926,6 +3147,13 @@ function showSettings(pageId = "general"): void {
         render();
       });
       row.append(label, select);
+    } else if (field.kind === "docTheme") {
+      const cards = docThemeCards(draft, (theme) => {
+        draft.docTheme = theme;
+        render();
+        body.querySelector<HTMLElement>(`.theme-card[data-theme="${theme}"]`)?.focus({ preventScroll: true });
+      });
+      row.append(label, cards);
     } else if (field.kind === "text") {
       const input = document.createElement("input");
       input.className = "jb-text";
@@ -3040,7 +3268,7 @@ window.addEventListener("storage", (event) => {
     state.themeMode = readThemeMode();
     applyTheme(true);
   } else if (event.key === STORAGE.zoom) {
-    state.zoomIndex = readZoomIndex();
+    state.zoom = readZoom();
     applyZoom(false);
   }
 });
@@ -3050,6 +3278,7 @@ async function start(): Promise<void> {
   applyDocumentSettings();
   renderTitlebarActions();
   installTooltips();
+  installPinchZoom();
   applyTheme(false);
   applyZoom(false);
   setActivePane(createPane());

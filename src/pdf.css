@@ -1,0 +1,55 @@
+.pdf-host { top: 35px; background: color-mix(in srgb, var(--chrome-bg) 82%, #808080); overscroll-behavior: contain; }
+.pdf-pages { width: max-content; min-width: 100%; padding: 12px; }
+.pdf-page { position: relative; width: calc(var(--page-width) * var(--total-scale-factor) * 1px); height: calc(var(--page-height) * var(--total-scale-factor) * 1px); margin: 0 auto 12px; background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35); --scale-round-x: 1px; --scale-round-y: 1px; }
+.pdf-page canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+
+/* 글자 조각이 겹친 자리의 선택 색이 진해지지 않게 불투명한 색을 층 전체에서 옅게 한다 */
+.pdf-text { opacity: 0.32; color-scheme: only light; position: absolute; inset: 0; overflow: clip; line-height: 1; text-align: initial; letter-spacing: normal; word-spacing: normal; -webkit-text-size-adjust: none; text-size-adjust: none; forced-color-adjust: none; transform-origin: 0 0; --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+.pdf-text span, .pdf-text br { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0 0; user-select: text; -webkit-user-select: text; }
+.pdf-text > span { z-index: 1; --font-height: 0; --scale-x: 1; --rotate: 0deg; font-size: calc(var(--text-scale-factor) * var(--font-height)); transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+.pdf-text[data-main-rotation="90"] { transform: rotate(90deg) translateY(-100%); }
+.pdf-text[data-main-rotation="180"] { transform: rotate(180deg) translate(-100%, -100%); }
+.pdf-text[data-main-rotation="270"] { transform: rotate(270deg) translateX(-100%); }
+.pdf-text ::selection { color: transparent; background: #2f7cf6; }
+.pdf-text br::selection { background: transparent; }
+.pdf-text .pdf-text-end { display: block; position: absolute; inset: 100% 0 0; z-index: 0; cursor: default; user-select: none; -webkit-user-select: none; }
+.pdf-text.selecting .pdf-text-end { top: 0; }
+#panes.selecting .pane:not(.selection-source) .pdf-text span { user-select: none; -webkit-user-select: none; }
+
+/* 확대하는 동안에는 보이지 않는 글자 수백 개를 매 프레임 다시 배치하지 않는다 */
+.pdf-pages.zooming .pdf-text, .pdf-pages.zooming .pdf-links { display: none; }
+
+.pdf-marks, .pdf-links { position: absolute; inset: 0; pointer-events: none; }
+.pdf-mark { position: absolute; background: #ffe066; mix-blend-mode: multiply; border-radius: 2px; }
+.pdf-mark.current { background: #ff922b; }
+.pdf-links a { position: absolute; pointer-events: auto; border-radius: 2px; cursor: pointer; }
+.pdf-links a:hover { background: rgba(47, 124, 246, 0.14); }
+#panes.selecting .pdf-links a { pointer-events: none; }
+
+.pdf-bar { position: absolute; top: 0; left: 0; right: 0; height: 35px; display: flex; align-items: center; justify-content: center; gap: 4px; padding: 0 8px; border-bottom: 1px solid var(--chrome-border); background: var(--chrome-bg); color: var(--tab-text); font-size: 12px; white-space: nowrap; overflow: hidden; user-select: none; -webkit-user-select: none; z-index: 2; }
+.pdf-bar[hidden] { display: none; }
+.pdf-bar.empty > * { visibility: hidden; }
+.pdf-bar button { display: flex; align-items: center; justify-content: center; min-width: 28px; height: 26px; padding: 0 7px; border: 0; border-radius: 5px; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.pdf-bar button:hover { background: color-mix(in srgb, var(--tab-text) 18%, transparent); color: var(--tab-active-text); }
+.pdf-bar button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 30%, transparent); color: var(--tab-active-text); }
+.pdf-bar input { width: 46px; height: 24px; padding: 0 6px; text-align: right; border: 1px solid var(--chrome-border); border-radius: 5px; background: var(--overlay-bg); color: var(--overlay-text); font: inherit; outline: none; }
+.pdf-bar input:focus { border-color: var(--accent); }
+.pdf-bar .pdf-percent { min-width: 44px; text-align: center; }
+.pdf-bar .pdf-separator { width: 1px; height: 16px; margin: 0 6px; background: var(--chrome-border); flex: none; }
+
+.pdf-message { max-width: 420px; margin: 15vh auto 0; padding: 20px; text-align: center; color: var(--tab-active-text); overflow-wrap: anywhere; }
+.pdf-message h3 { margin: 0 0 8px; }
+.pdf-message p { margin: 6px 0; color: var(--muted); }
+.pdf-message form { display: flex; gap: 6px; margin-top: 14px; }
+.pdf-message input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--chrome-border); border-radius: 6px; background: var(--overlay-bg); color: var(--overlay-text); font: inherit; outline: none; }
+.pdf-message input:focus { border-color: var(--accent); }
+.pdf-message button { padding: 7px 14px; border: 0; border-radius: 6px; background: var(--accent); color: #fff; font: inherit; cursor: pointer; }
+
+@media (pointer: coarse) {
+  .pdf-host { top: 45px; }
+  .pdf-bar { height: 45px; }
+  .pdf-bar button { min-width: 40px; height: 38px; }
+  .pdf-bar input { height: 34px; font-size: 16px; }
+}
+.pane:has(.pdf-bar) .pdf-bar { container-type: inline-size; }
+@container (max-width: 430px) { .pdf-bar .pdf-wide { display: none; } }

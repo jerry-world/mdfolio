@@ -15,6 +15,20 @@ def license_texts(directory: pathlib.Path) -> list[str]:
     files = sorted(p for p in directory.iterdir() if p.is_file() and LICENSE_FILE.match(p.name))
     return [p.read_text(encoding="utf-8", errors="replace").strip() for p in files]
 
+# 패키지 안에 따로 라이선스가 붙어 오는 파일 중 앱에 실제로 넣는 것(pdf-assets.ts 와 맞춘다)
+BUNDLED_PARTS = {
+    "pdfjs-dist": [
+        ("Adobe CMap 문자표", "BSD-3-Clause", ["cmaps/LICENSE"]),
+        ("Foxit 기호 글꼴(PDFium)", "BSD-3-Clause", ["standard_fonts/LICENSE_FOXIT"]),
+        ("CGATS001 색상 프로파일", "CC0-1.0", ["iccs/LICENSE"]),
+        ("OpenJPEG 해독기", "BSD-2-Clause", ["wasm/LICENSE_OPENJPEG", "wasm/LICENSE_PDFJS_OPENJPEG"]),
+        ("JBIG2 해독기(PDFium)", "BSD-3-Clause AND Apache-2.0", ["wasm/LICENSE_JBIG2", "wasm/LICENSE_PDFJS_JBIG2"]),
+        ("qcms 색상 변환기", "MIT", ["wasm/LICENSE_QCMS", "wasm/LICENSE_PDFJS_QCMS"]),
+    ]
+}
+# 노드에서만 쓰는 선택 의존성이라 앱에 묶이지 않는다
+NOT_BUNDLED = re.compile(r"^@napi-rs/canvas")
+
 def npm_packages():
     out = subprocess.run(["npm", "ls", "--omit=dev", "--all", "--parseable"], cwd=ROOT, capture_output=True, text=True).stdout
     seen = set()
@@ -22,9 +36,11 @@ def npm_packages():
         directory = pathlib.Path(line)
         meta = json.loads((directory / "package.json").read_text(encoding="utf-8"))
         key = (meta["name"], meta.get("version", ""))
-        if key in seen:
+        if key in seen or NOT_BUNDLED.match(meta["name"]):
             continue
         seen.add(key)
+        for label, part_license, files in BUNDLED_PARTS.get(meta["name"], []):
+            yield f'{meta["name"]} {meta.get("version", "")} - {label}', part_license, [(directory / f).read_text(encoding="utf-8", errors="replace").strip() for f in files]
         license = meta.get("license") or "UNKNOWN"
         if isinstance(license, dict):
             license = license.get("type", "UNKNOWN")

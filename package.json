@@ -32,6 +32,7 @@
     "markdown-it-footnote": "^4.1.0",
     "markdown-it-task-lists": "^2.1.1",
     "mermaid": "^13.0.0",
+    "pdfjs-dist": "^6.5.438",
     "sakura.css": "^1.5.1",
     "simpledotcss": "^2.3.8",
     "tufte-css": "^1.9.0",

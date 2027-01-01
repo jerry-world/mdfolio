@@ -7,13 +7,16 @@ import { resolveResource } from "@tauri-apps/api/path";
 import { ask, message, open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
 import "./styles.css";
+import "./pdf.css";
 import { applyDocumentTheme, DOC_THEMES, previewStyle, type DocTheme, documentStyleSheet, isDocTheme, type ResolvedTheme } from "./doc-styles";
 import { createMarkdownEditor, type MarkdownEditor } from "./editor";
 import { DEFAULT_ZOOM, gestureZoomFactor, MAX_ZOOM, MIN_ZOOM, parseZoom, pinchZoom, stepZoom, wheelZoomFactor, ZOOM_STEPS } from "./zoom";
 import { recentFiles, rememberFile } from "./recent";
 import { checkForUpdates, type UpdateUi } from "./updater";
 import { Finder, type FindResult } from "./find";
-import { basename, dirname, isExternalUrl, isMarkdownPath, resolvePath } from "./paths";
+import { basename, dirname, isExternalUrl, isMarkdownPath, isPdfPath, resolvePath } from "./paths";
+import { type PdfPosition, PdfView } from "./pdf";
+import { isPdfFit, MAX_SCALE, MIN_SCALE } from "./pdf-scale";
 import { renderMarkdown, renderMermaid, showMermaidSource, slugify, upgradeCallouts } from "./render";
 import {
   DEFAULT_SETTINGS,
@@ -76,6 +79,10 @@ interface Tab {
   savedText: string | null;
   /** ⌘T 로 만든 저장 전 새 문서 - 경로가 없어 감시·다시 읽기·세션 복원에서 뺀다. 처음 저장할 때 위치를 묻는다 */
   untitled: string | null;
+  /** PDF 탭이면 뷰어 - 읽기 전용이고 배율·위치를 문서와 따로 가진다 */
+  pdf: PdfView | null;
+  /** 아직 읽지 않은 PDF 의 되돌아갈 위치 */
+  pdfPosition: PdfPosition | undefined;
 }
 
 interface Pane {
@@ -102,13 +109,14 @@ interface OpenOptions {
   heading?: string;
   activate?: boolean;
   scrollTop?: number;
+  pdfPosition?: PdfPosition;
   preview?: boolean;
   /** false 면 탭을 열어도 키보드 포커스를 옮기지 않는다(트리에서 방향키로 훑어볼 때) */
   focus?: boolean;
 }
 
 interface SessionPane {
-  tabs: { path: string; scrollTop: number }[];
+  tabs: { path: string; scrollTop: number; pdf?: PdfPosition }[];
   active: number;
 }
 
@@ -142,7 +150,7 @@ const SAVE_DEBOUNCE_MS = 400;
 const MIN_PANE_SIZE = 160;
 const THEME_ORDER: ThemeMode[] = ["auto", "light", "dark"];
 const THEME_LABELS: Record<ThemeMode, string> = { auto: "시스템", light: "라이트", dark: "다크" };
-const OPEN_FILTER_EXTENSIONS = ["md", "markdown", "mdown", "mkd", "mdx", "txt"];
+const OPEN_FILTER_EXTENSIONS = ["md", "markdown", "mdown", "mkd", "mdx", "txt", "pdf"];
 const STORAGE = { session: "mdfolio.session", theme: "mdfolio.theme", zoom: "mdfolio.zoomLevel", legacyZoom: "mdfolio.zoom" };
 const currentWindow = getCurrentWebviewWindow();
 const IS_MAIN_WINDOW = currentWindow.label === "main";
@@ -280,6 +288,13 @@ function applyZoom(announce: boolean): void {
 }
 
 function changeZoom(delta: number | "reset"): void {
+  const pdf = activeTab()?.pdf;
+  if (pdf) {
+    if (delta === "reset") pdf.setFit("auto");
+    else pdf.step(delta);
+    showToast(`확대 ${pdf.percentText}`);
+    return;
+  }
   state.zoom = delta === "reset" ? DEFAULT_ZOOM : stepZoom(state.zoom, delta);
   applyZoom(true);
 }
@@ -330,7 +345,10 @@ interface Pinch {
   slowFrames: number;
   frame: number;
   view: HTMLElement | null;
+  x: number;
   y: number;
+  /** PDF 위에서 시작했으면 문서 배율 대신 그 PDF 의 배율을 바꾼다 */
+  pdf: PdfView | null;
   restore: () => void;
 }
 let pinch: Pinch | null = null;
@@ -341,7 +359,12 @@ function startPinch(x: number, y: number): void {
   const pane = paneFromElement(document.elementFromPoint(x, y));
   const tab = pane && activeTabOf(pane);
   const editor = tab?.mode === "edit" ? tab.editor : null;
-  pinch = { base: state.zoom, target: state.zoom, shown: state.zoom, live: true, slowFrames: 0, frame: 0, view: editor?.element ?? tab?.doc ?? null, y, restore: anchorZoom(x, y) };
+  if (tab?.pdf) {
+    const { scale } = tab.pdf;
+    pinch = { base: scale, target: scale, shown: scale, live: true, slowFrames: 0, frame: 0, view: null, x, y, pdf: tab.pdf, restore: () => undefined };
+    return;
+  }
+  pinch = { base: state.zoom, target: state.zoom, shown: state.zoom, live: true, slowFrames: 0, frame: 0, view: editor?.element ?? tab?.doc ?? null, x, y, pdf: null, restore: anchorZoom(x, y) };
 }
 
 // 문서는 CSS 의 will-change 로 늘 자기 레이어에 둔다 - 핀치 도중에 레이어를 새로 만들면 WebKit 이 옛 그림을 지우지 않아 뒤에 겹쳐 보인다.
@@ -362,6 +385,11 @@ function stretchView({ view, shown, target, y }: Pinch): void {
 function drawPinch(): void {
   if (!pinch) return;
   pinch.frame = 0;
+  if (pinch.pdf) {
+    pinch.pdf.zoomTo(pinch.target, pinch.x, pinch.y);
+    showToast(`확대 ${pinch.pdf.percentText}`);
+    return;
+  }
   showToast(`확대 ${Math.round(pinch.target * 100)}%`);
   if (!pinch.live) {
     stretchView(pinch);
@@ -379,7 +407,8 @@ function drawPinch(): void {
 
 function pinchTo(zoom: number): void {
   if (!pinch) return;
-  pinch.target = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, zoom));
+  const [minimum, maximum] = pinch.pdf ? [MIN_SCALE, MAX_SCALE] : [MIN_ZOOM, MAX_ZOOM];
+  pinch.target = Math.min(maximum, Math.max(minimum, zoom));
   pinch.frame ||= requestAnimationFrame(drawPinch);
 }
 
@@ -387,9 +416,16 @@ function endPinch(): void {
   window.clearTimeout(wheelPinchTimer);
   wheelPinchTimer = undefined;
   if (!pinch) return;
-  const { base, target, frame, view, restore } = pinch;
+  const { base, target, frame, view, x, y, pdf, restore } = pinch;
   pinch = null;
   cancelAnimationFrame(frame);
+  if (pdf) {
+    if (target !== base) {
+      pdf.zoomTo(target, x, y);
+      showToast(`확대 ${pdf.percentText}`);
+    }
+    return;
+  }
   if (view) for (const property of ["transform", "transform-origin", "--doc-zoom"]) view.style.removeProperty(property);
   if (target === base) return;
   state.zoom = pinchZoom(target);
@@ -465,6 +501,13 @@ async function paint(tab: Tab, text: string, keepScroll: boolean): Promise<void>
 
 async function loadTab(tab: Tab, keepScroll: boolean): Promise<void> {
   if (tab.untitled) return;
+  if (tab.pdf) {
+    await tab.pdf.load(() => invoke<ArrayBuffer>("read_bytes", { path: tab.path }), tab.pdfPosition);
+    tab.pdfPosition = undefined;
+    const pane = paneOfTab(tab);
+    if (pane && pane.activeTabId === tab.id && !pane.findbar.hidden) runFind(pane, true);
+    return;
+  }
   try {
     const text = await invoke<string>("read_text", { path: tab.path });
     if (tab.editor) {
@@ -487,6 +530,11 @@ async function loadTab(tab: Tab, keepScroll: boolean): Promise<void> {
 }
 
 function scrollToHeading(tab: Tab, id: string): void {
+  if (tab.pdf) {
+    const page = /^page=(\d+)/.exec(id);
+    if (page) tab.pdf.goToPage(Number(page[1]) - 1);
+    return;
+  }
   const target = tab.root.getElementById(id) ?? tab.root.getElementById(slugify(id));
   target?.scrollIntoView({ block: "start" });
 }
@@ -521,7 +569,7 @@ function handleDocumentClick(tab: Tab, event: MouseEvent): void {
   }
   const [pathPart, hash] = href.split("#");
   const target = resolvePath(dirname(tab.path), safeDecode(pathPart));
-  if (isMarkdownPath(target)) void openFile(target, { pane, heading: hash ? safeDecode(hash) : undefined });
+  if (isMarkdownPath(target) || isPdfPath(target)) void openFile(target, { pane, heading: hash ? safeDecode(hash) : undefined });
   else void openPath(target).catch((error) => showToast(`열 수 없음: ${error}`));
 }
 
@@ -533,11 +581,21 @@ function createTab(path: string, untitled: string | null = null): Tab {
   host.tabIndex = -1;
   host.hidden = true;
   const root = host.attachShadow({ mode: "open" });
-  root.adoptedStyleSheets = [documentStyleSheet()];
+  const isPdf = !untitled && isPdfPath(path);
+  if (!isPdf) root.adoptedStyleSheets = [documentStyleSheet()];
   const doc = document.createElement("div");
   doc.className = "doc markdown-body";
-  root.append(doc);
-  const tab: Tab = { id: nextId++, path, host, root, doc, source: null, scrollTop: 0, preview: false, mode: "read", editor: null, editorHost: null, savedText: null, untitled };
+  // PDF 는 글자 선택을 document 의 선택으로 다뤄야 해서 Shadow DOM 밖에 그리고 slot 으로 비춘다
+  root.append(isPdf ? document.createElement("slot") : doc);
+  const tab: Tab = { id: nextId++, path, host, root, doc, source: null, scrollTop: 0, preview: false, mode: "read", editor: null, editorHost: null, savedText: null, untitled, pdf: null, pdfPosition: undefined };
+  if (isPdf) {
+    tab.pdf = new PdfView(host, {
+      openExternal: (url) => void openUrl(url).catch((error) => showToast(`열 수 없음: ${error}`)),
+      notify: showToast,
+      positionChanged: scheduleSave,
+      focus: () => host.focus({ preventScroll: true }),
+    });
+  }
   doc.addEventListener("click", (event) => handleDocumentClick(tab, event));
   host.addEventListener(
     "scroll",
@@ -591,25 +649,32 @@ async function openFile(path: string, options: OpenOptions = {}): Promise<Tab> {
   const tab = createTab(path);
   tab.preview = Boolean(options.preview);
   tab.scrollTop = options.scrollTop ?? 0;
+  tab.pdfPosition = options.pdfPosition;
   const activeIndex = pane.tabs.findIndex((candidate) => candidate.id === pane.activeTabId);
   const index = replaced ? pane.tabs.indexOf(replaced) : activeIndex >= 0 ? activeIndex + 1 : pane.tabs.length;
   pane.tabs.splice(index, 0, tab);
-  pane.content.append(tab.host);
+  attachTabTo(pane, tab);
   if (options.activate !== false) activateTab(pane, tab, focus);
   else renderTabbar(pane);
   // 새 미리보기를 먼저 띄운 뒤 예전 미리보기를 닫아야 닫힌 자리의 옆 탭이 잠깐 활성화되지 않는다
   if (replaced) closeTab(pane, replaced, false);
   await loadTab(tab, false);
-  if (!tab.host.hidden) tab.host.scrollTop = tab.scrollTop;
+  if (!tab.host.hidden) restoreScroll(tab);
   if (options.heading) scrollToHeading(tab, options.heading);
   scheduleSave();
   return tab;
 }
 
 async function openFiles(paths: string[], pane?: Pane): Promise<void> {
-  const accepted = paths.filter((path) => isMarkdownPath(path) || /\.txt$/i.test(path));
-  if (accepted.length < paths.length) showToast("마크다운 파일만 열 수 있습니다");
+  const accepted = paths.filter((path) => isMarkdownPath(path) || isPdfPath(path) || /\.txt$/i.test(path));
+  if (accepted.length < paths.length) showToast("마크다운·PDF 파일만 열 수 있습니다");
   for (const path of accepted) await openFile(path, { pane });
+}
+
+// PDF 는 칸 폭에 따라 높이가 달라져 픽셀 대신 쪽과 비율로 되돌아간다
+function restoreScroll(tab: Tab): void {
+  if (tab.pdf) tab.pdf.sync();
+  else tab.host.scrollTop = tab.scrollTop;
 }
 
 function activateTab(pane: Pane, tab: Tab, focus = true): void {
@@ -617,7 +682,8 @@ function activateTab(pane: Pane, tab: Tab, focus = true): void {
   if (previous && previous !== tab) showTabView(previous, false);
   pane.activeTabId = tab.id;
   showTabView(tab, true);
-  tab.host.scrollTop = tab.scrollTop;
+  restoreScroll(tab);
+  if (previous !== tab) previous?.pdf?.clearFind();
   setActivePane(pane);
   renderTabbar(pane);
   updateEmpty(pane);
@@ -635,6 +701,7 @@ function disposeTab(tab: Tab, remember: boolean): void {
   if (finder.isActiveOn(tab.doc)) finder.clear();
   tab.host.remove();
   tab.editor?.destroy();
+  tab.pdf?.destroy();
   tab.editorHost?.remove();
   if (remember && !tab.untitled) {
     state.closed.push(tab.path);
@@ -736,11 +803,16 @@ function showTabView(tab: Tab, visible: boolean): void {
   const editing = tab.mode === "edit" && tab.editorHost !== null;
   tab.host.hidden = !visible || editing;
   if (tab.editorHost) tab.editorHost.hidden = !visible || !editing;
+  if (tab.pdf) {
+    tab.pdf.bar.hidden = !visible;
+    if (!visible) tab.pdf.hide();
+  }
 }
 
 function attachTabTo(pane: Pane, tab: Tab): void {
   pane.content.append(tab.host);
   if (tab.editorHost) pane.content.append(tab.editorHost);
+  if (tab.pdf) pane.content.append(tab.pdf.bar);
 }
 
 // 글자를 칠 때마다 탭 바 전체를 다시 그리지 않고 표시만 바꾼다. 창 단위 저장 안 함 여부는 바뀔 때만 Rust 에 알린다(⌘Q 확인용)
@@ -759,6 +831,10 @@ function toggleEdit(): void {
   const pane = activePane();
   const tab = activeTabOf(pane);
   if (!tab) return;
+  if (tab.pdf) {
+    showToast("PDF는 편집할 수 없습니다");
+    return;
+  }
   if (tab.mode === "read") enterEdit(pane, tab);
   else leaveEdit(tab);
   renderPaneActions(pane);
@@ -1274,7 +1350,7 @@ function layoutPanes(): void {
     panesElement.replaceChildren(...wanted);
     for (const pane of state.panes) {
       const tab = activeTabOf(pane);
-      if (tab) tab.host.scrollTop = tab.scrollTop;
+      if (tab) restoreScroll(tab);
     }
   }
   applyGrid();
@@ -1470,7 +1546,7 @@ function renderPaneActions(pane: Pane): void {
   const movable = state.panes.length > 1 && !state.layout.locked;
   const buttons: HTMLElement[] = [];
   const current = activeTabOf(pane);
-  if (current) {
+  if (current && !current.pdf) {
     const editing = current.mode === "edit";
     const toggle = paneActionButton(pane, editing ? READ_ICON : EDIT_ICON, `${editing ? "읽기" : "편집"} (${formatKeys("Mod+E")})`, () => toggleEdit());
     toggle.classList.add("edit-toggle");
@@ -1698,7 +1774,7 @@ function splitActivePane(side: PaneSide = "after"): void {
   const tab = activeTabOf(pane);
   const newPane = addPane(pane, side);
   if (!newPane) return;
-  if (tab) void openFile(tab.path, { pane: newPane, scrollTop: tab.host.scrollTop });
+  if (tab) void openFile(tab.path, { pane: newPane, scrollTop: tab.host.scrollTop, pdfPosition: tab.pdf?.savedPosition });
   else setActivePane(newPane);
 }
 
@@ -2202,9 +2278,15 @@ function updateFindCount(pane: Pane, result: FindResult): void {
   pane.findCount.textContent = pane.findInput.value ? `${result.current} / ${result.count}` : "";
 }
 
-function runFind(pane: Pane): void {
+function runFind(pane: Pane, keepView = false): void {
   const tab = activeTabOf(pane);
   if (!tab) return;
+  if (tab.pdf) {
+    void tab.pdf.find(pane.findInput.value, (result) => {
+      if (!pane.findbar.hidden && activeTabOf(pane) === tab) updateFindCount(pane, result);
+    }, keepView);
+    return;
+  }
   updateFindCount(pane, finder.search(tab.doc, pane.findInput.value));
 }
 
@@ -2232,13 +2314,17 @@ function findStep(delta: number): void {
     openFind();
     return;
   }
-  if (!finder.isActiveOn(tab.doc)) runFind(pane);
+  if (tab.pdf) {
+    if (tab.pdf.findQuery !== pane.findInput.value) runFind(pane);
+    else updateFindCount(pane, tab.pdf.findStep(delta));
+  } else if (!finder.isActiveOn(tab.doc)) runFind(pane);
   else updateFindCount(pane, finder.move(delta));
 }
 
 function closeFind(pane: Pane): void {
   pane.findbar.hidden = true;
   finder.clear();
+  activeTabOf(pane)?.pdf?.clearFind();
   activeTabOf(pane)?.host.focus({ preventScroll: true });
 }
 
@@ -2271,12 +2357,28 @@ function showShortcuts(): void {
   openOverlay(panel);
 }
 
-function showOutline(): void {
+interface OutlineEntry {
+  title: string;
+  depth: number;
+  go: () => void;
+}
+
+async function outlineOf(tab: Tab): Promise<OutlineEntry[]> {
+  if (tab.pdf) return tab.pdf.outline();
+  return Array.from(tab.doc.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"), (heading) => ({
+    title: (heading.textContent ?? "").trim(),
+    depth: Number(heading.tagName[1]) - 1,
+    go: () => heading.scrollIntoView({ block: "start" }),
+  }));
+}
+
+async function showOutline(): Promise<void> {
   const tab = activeTab();
   if (!tab) return;
-  const headings = Array.from(tab.doc.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"));
+  const headings = await outlineOf(tab);
+  if (activeTab() !== tab) return;
   if (!headings.length) {
-    showToast("제목 없음");
+    showToast(tab.pdf ? "목차가 없는 PDF" : "제목 없음");
     return;
   }
   const panel = document.createElement("div");
@@ -2285,21 +2387,21 @@ function showOutline(): void {
   input.placeholder = "제목 검색";
   const list = document.createElement("div");
   panel.append(input, list);
-  let visible: HTMLElement[] = headings;
+  let visible = headings;
   let selected = 0;
 
-  const go = (heading: HTMLElement | undefined) => {
+  const go = (heading: OutlineEntry | undefined) => {
     if (!heading) return;
     closeOverlay();
-    heading.scrollIntoView({ block: "start" });
+    heading.go();
   };
   const draw = () => {
     list.replaceChildren(
       ...visible.map((heading, index) => {
         const item = document.createElement("div");
         item.className = `outline-item${index === selected ? " selected" : ""}`;
-        item.style.paddingLeft = `${8 + (Number(heading.tagName[1]) - 1) * 14}px`;
-        item.textContent = (heading.textContent ?? "").trim();
+        item.style.paddingLeft = `${8 + heading.depth * 14}px`;
+        item.textContent = heading.title;
         item.addEventListener("click", () => go(heading));
         return item;
       }),
@@ -2308,7 +2410,7 @@ function showOutline(): void {
   };
   input.addEventListener("input", () => {
     const query = input.value.trim().toLowerCase();
-    visible = headings.filter((heading) => (heading.textContent ?? "").toLowerCase().includes(query));
+    visible = headings.filter((heading) => heading.title.toLowerCase().includes(query));
     selected = 0;
     draw();
   });
@@ -2334,7 +2436,7 @@ async function showOpenDialog(): Promise<void> {
   const selected = await openDialog({
     multiple: true,
     defaultPath: current ? dirname(current.path) : undefined,
-    filters: [{ name: "Markdown", extensions: OPEN_FILTER_EXTENSIONS }],
+    filters: [{ name: "Markdown, PDF", extensions: OPEN_FILTER_EXTENSIONS }],
   });
   if (!selected) return;
   await openFiles(Array.isArray(selected) ? selected : [selected]);
@@ -2495,12 +2597,17 @@ function saveSession(): void {
     panes: state.panes.map((pane) => {
       const kept = pane.tabs.filter((tab) => !tab.preview && !tab.untitled);
       return {
-        tabs: kept.map((tab) => ({ path: tab.path, scrollTop: tab.scrollTop })),
+        tabs: kept.map((tab) => ({ path: tab.path, scrollTop: tab.scrollTop, pdf: tab.pdfPosition ?? tab.pdf?.savedPosition })),
         active: kept.findIndex((tab) => tab.id === pane.activeTabId),
       };
     }),
   };
   localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+}
+
+function parsePdfPosition(saved: PdfPosition | undefined): PdfPosition | undefined {
+  if (!saved || ![saved.page, saved.ratio, saved.scale].every(Number.isFinite)) return undefined;
+  return { page: Math.max(0, Math.trunc(saved.page)), ratio: saved.ratio, scale: saved.scale, fit: isPdfFit(saved.fit) ? saved.fit : null };
 }
 
 async function restoreSession(): Promise<void> {
@@ -2525,7 +2632,7 @@ async function restoreSession(): Promise<void> {
     const tabs: Tab[] = [];
     for (const entry of saved.tabs) {
       if (!(await invoke<boolean>("path_exists", { path: entry.path }))) continue;
-      tabs.push(await openFile(entry.path, { pane, activate: false, scrollTop: entry.scrollTop }));
+      tabs.push(await openFile(entry.path, { pane, activate: false, scrollTop: entry.scrollTop, pdfPosition: parsePdfPosition(entry.pdf) }));
     }
     if (tabs.length) activateTab(pane, tabs[Math.max(0, Math.min(saved.active, tabs.length - 1))] ?? tabs[0]);
   }
@@ -2577,7 +2684,7 @@ const MENU_ACTIONS: Record<string, () => void> = {
   "layout-lock": toggleLayoutLock,
   "tab-next": () => nextTab(1),
   "tab-previous": () => nextTab(-1),
-  outline: showOutline,
+  outline: () => void showOutline(),
   "zoom-in": () => changeZoom(1),
   "zoom-out": () => changeZoom(-1),
   "zoom-reset": () => changeZoom("reset"),

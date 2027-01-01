@@ -230,7 +230,8 @@ body.layout-editing .pane-actions .pane-grip { cursor: grabbing; }
 .tree-row .folder-icon { color: #8c9bb0; }
 :root[data-theme="light"] .tree-row .folder-icon { color: #7a8aa3; }
 .tree-row .md-icon { color: #f05252; }
-.tree:focus .tree-row.selected .folder-icon, .tree:focus .tree-row.selected .md-icon { color: #fff; }
+.tree-row .pdf-icon { color: #7c5cd6; }
+.tree:focus .tree-row.selected .folder-icon, .tree:focus .tree-row.selected .md-icon, .tree:focus .tree-row.selected .pdf-icon { color: #fff; }
 .editor-host { position: absolute; inset: 0; overflow: hidden; background: var(--doc-bg); }
 .editor-host[hidden] { display: none; }
 .editor-host .cm-editor { height: 100%; }

@@ -39,6 +39,10 @@ export function isMarkdownPath(path: string): boolean {
   return /\.(md|markdown|mdown|mkd|mdx)$/i.test(path);
 }
 
+export function isPdfPath(path: string): boolean {
+  return /\.pdf$/i.test(path);
+}
+
 export function isExternalUrl(href: string): boolean {
   return /^[a-z][a-z0-9+.-]*:/i.test(href) && !/^file:/i.test(href) && !WINDOWS_DRIVE.test(href);
 }

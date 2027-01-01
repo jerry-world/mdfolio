@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { basename } from "./paths";
+import { basename, isPdfPath } from "./paths";
 import { formatKeys, IS_MAC } from "./shortcuts";
 
 export interface TreeNode {
@@ -53,6 +53,8 @@ const TREE_ICONS = {
     '<svg class="tree-icon folder-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M1.5 4a1 1 0 0 1 1-1h3.6l1.4 1.5h5a1 1 0 0 1 1 1V7H4.3a1 1 0 0 0-.95.68L1.5 12.5z" fill="currentColor" opacity="0.75"/><path d="M3.4 7.7A1 1 0 0 1 4.35 7H14.6a.6.6 0 0 1 .57.79l-1.55 4.5a1 1 0 0 1-.95.71H1.9z" fill="currentColor"/></svg>',
   markdown:
     '<svg class="tree-icon md-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.5 1.5h6l3 3v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z" fill="currentColor"/><path d="M9.5 1.5v3h3" fill="none" stroke="#fff" stroke-opacity="0.6" stroke-width="1"/><text x="8" y="12.3" text-anchor="middle" font-size="5.2" font-weight="800" fill="#fff" font-family="-apple-system, Helvetica, sans-serif">MD</text></svg>',
+  pdf:
+    '<svg class="tree-icon pdf-icon" viewBox="0 0 16 16" width="15" height="15" aria-hidden="true"><path d="M3.5 1.5h6l3 3v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-11a1 1 0 0 1 1-1z" fill="currentColor"/><path d="M9.5 1.5v3h3" fill="none" stroke="#fff" stroke-opacity="0.6" stroke-width="1"/><text x="7.5" y="12.3" text-anchor="middle" font-size="4.6" font-weight="800" fill="#fff" font-family="-apple-system, Helvetica, sans-serif">PDF</text></svg>',
 };
 
 const SIDEBAR_ICONS = {
@@ -241,7 +243,7 @@ export class Sidebar {
   async open(folder: string, showSidebar = true): Promise<boolean> {
     let tree: TreeNode[];
     try {
-      tree = await invoke<TreeNode[]>("list_markdown_tree", { root: folder, options: this.callbacks.treeOptions() });
+      tree = await invoke<TreeNode[]>("list_document_tree", { root: folder, options: this.callbacks.treeOptions() });
     } catch (error) {
       this.callbacks.notify(`폴더를 열 수 없음: ${error}`);
       this.forgetFolder(folder);
@@ -258,7 +260,7 @@ export class Sidebar {
     void invoke("watch_folder", { root: folder }).catch(() => undefined);
     if (showSidebar) this.show();
     this.render();
-    if (!tree.length) this.callbacks.notify("마크다운 파일 없음");
+    if (!tree.length) this.callbacks.notify("마크다운·PDF 파일 없음");
     return true;
   }
 
@@ -329,7 +331,7 @@ export class Sidebar {
   async refresh(): Promise<void> {
     if (!this.folder) return;
     try {
-      this.tree = await invoke<TreeNode[]>("list_markdown_tree", { root: this.folder, options: this.callbacks.treeOptions() });
+      this.tree = await invoke<TreeNode[]>("list_document_tree", { root: this.folder, options: this.callbacks.treeOptions() });
       this.render();
     } catch (error) {
       this.callbacks.notify(`새로 고침 실패: ${error}`);
@@ -410,7 +412,7 @@ export class Sidebar {
     const label = document.createElement("span");
     label.className = "tree-label";
     label.textContent = this.callbacks.hideMarkdownExtension() ? name.replace(MARKDOWN_SUFFIX, "") : name;
-    row.insertAdjacentHTML("beforeend", TREE_ICONS.markdown);
+    row.insertAdjacentHTML("beforeend", isPdfPath(path) ? TREE_ICONS.pdf : TREE_ICONS.markdown);
     row.append(label);
     if (hint) {
       const hintElement = document.createElement("span");

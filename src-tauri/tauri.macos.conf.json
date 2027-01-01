@@ -17,6 +17,19 @@
         ]
       },
       {
+        "ext": [
+          "pdf"
+        ],
+        "name": "PDF",
+        "description": "PDF document",
+        "role": "Viewer",
+        "rank": "Alternate",
+        "mimeType": "application/pdf",
+        "contentTypes": [
+          "com.adobe.pdf"
+        ]
+      },
+      {
         "ext": [],
         "name": "Folder",
         "role": "Viewer",

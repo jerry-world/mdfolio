@@ -13,7 +13,7 @@ use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, Webvi
 const WIKILINK_SEARCH_DEPTH: usize = 6;
 const WIKILINK_ANCESTOR_LEVELS: usize = 4;
 const TREE_ENTRY_LIMIT: usize = 30_000;
-const MARKDOWN_EXTENSIONS: [&str; 5] = ["md", "markdown", "mdown", "mkd", "mdx"];
+const DOCUMENT_EXTENSIONS: [&str; 6] = ["md", "markdown", "mdown", "mkd", "mdx", "pdf"];
 const IGNORED_DIRECTORIES: [&str; 5] = ["node_modules", "target", "dist", "build", "__pycache__"];
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -61,10 +61,10 @@ fn target_window(app: &AppHandle) -> Option<WebviewWindow> {
         .cloned()
 }
 
-fn is_markdown(path: &Path) -> bool {
+fn is_document(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
-        .map(|extension| MARKDOWN_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
+        .map(|extension| DOCUMENT_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
         .unwrap_or(false)
 }
 
@@ -199,7 +199,7 @@ impl TreeOptions {
     }
 }
 
-// 마크다운이 하나도 없는 폴더는 트리에서 뺀다. 심볼릭 링크 폴더는 순환을 막으려고 따라가지 않는다
+// 마크다운·PDF 가 하나도 없는 폴더는 트리에서 뺀다. 심볼릭 링크 폴더는 순환을 막으려고 따라가지 않는다
 fn build_tree(directory: &Path, options: &TreeOptions, budget: &mut usize) -> Vec<TreeNode> {
     let Ok(entries) = fs::read_dir(directory) else {
         return Vec::new();
@@ -222,7 +222,7 @@ fn build_tree(directory: &Path, options: &TreeOptions, budget: &mut usize) -> Ve
             if !children.is_empty() {
                 folders.push(TreeNode { name, path: path.to_string_lossy().into_owned(), children: Some(children) });
             }
-        } else if (file_type.is_file() || file_type.is_symlink()) && is_markdown(&path) {
+        } else if (file_type.is_file() || file_type.is_symlink()) && is_document(&path) {
             files.push(TreeNode { name, path: path.to_string_lossy().into_owned(), children: None });
         }
     }
@@ -234,7 +234,7 @@ fn build_tree(directory: &Path, options: &TreeOptions, budget: &mut usize) -> Ve
 }
 
 #[tauri::command]
-async fn list_markdown_tree(root: String, options: Option<TreeOptions>) -> Result<Vec<TreeNode>, String> {
+async fn list_document_tree(root: String, options: Option<TreeOptions>) -> Result<Vec<TreeNode>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let root = PathBuf::from(root);
         if !root.is_dir() {
@@ -336,6 +336,12 @@ fn read_text(path: String) -> Result<String, String> {
     fs::read(&path)
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
         .map_err(|error| error.to_string())
+}
+
+// 큰 파일을 JSON 숫자 배열로 바꾸지 않고 그대로 넘긴다
+#[tauri::command(async)]
+fn read_bytes(path: String) -> Result<tauri::ipc::Response, String> {
+    fs::read(&path).map(tauri::ipc::Response::new).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -664,7 +670,8 @@ pub fn run() {
             watch_file,
             unwatch_file,
             resolve_wikilink,
-            list_markdown_tree,
+            list_document_tree,
+            read_bytes,
             classify_paths,
             watch_folder,
             unwatch_folder,
@@ -735,7 +742,7 @@ mod tests {
     }
 
     #[test]
-    fn tree_keeps_only_markdown_and_skips_hidden_and_empty_folders() {
+    fn tree_keeps_only_documents_and_skips_hidden_and_empty_folders() {
         let root = temporary_tree("tree");
         fs::create_dir_all(root.join("empty")).unwrap();
         fs::create_dir_all(root.join("node_modules/pkg")).unwrap();

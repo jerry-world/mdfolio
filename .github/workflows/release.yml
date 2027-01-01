@@ -1,6 +1,7 @@
 # 버전 태그(v*)를 push 하면 macOS(Apple Silicon·Intel)·Windows·Linux 판을 빌드해 그 태그의 Release 에 올린다.
-# 자동 업데이트용 서명 파일(.sig)과 latest.json 도 함께 올린다. 앱은 releases/latest 의 latest.json 을 보므로
-# Release 는 미리 보기(prerelease)로 두지 않는다.
+# 순서: 초안 Release 만들기 → 네 플랫폼 빌드·올리기 → latest.json 을 한 번만 만들어 올리고 공개.
+# 빌드마다 latest.json 을 고치면 서로 부딪혀 빠지는 플랫폼이 생기고, 먼저 공개하면 그동안 앱이 업데이트 정보를 못 찾는다.
+# 앱은 releases/latest 의 latest.json 을 보므로 Release 는 미리 보기(prerelease)로 두지 않는다.
 name: release
 
 on:
@@ -15,8 +16,31 @@ on:
 permissions:
   contents: write
 
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_REPO: ${{ github.repository }}
+
 jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.release.outputs.id }}
+    steps:
+      - id: release
+        name: 초안 Release 준비 (이미 있으면 그대로 사용)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --draft --verify-tag --title "MDFolio ${TAG#v}" --notes ""
+            sleep 5
+          fi
+          id=$(gh release view "$TAG" --json databaseId --jq .databaseId)
+          test -n "$id"
+          echo "id=$id" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -65,8 +89,27 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
-          tagName: ${{ inputs.tag || github.ref_name }}
-          releaseName: "MDFolio __VERSION__"
-          prerelease: false
-          releaseDraft: false
+          releaseId: ${{ needs.prepare.outputs.release_id }}
+          includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: latest.json 만들어 올리기
+        run: |
+          gh release download "$TAG" --pattern '*.sig' --dir signatures
+          node scripts/make-update-manifest.mjs "$GH_REPO" "$TAG" signatures latest.json
+          gh release upload "$TAG" latest.json --clobber
+
+      - name: Release 공개
+        run: gh release edit "$TAG" --draft=false

@@ -83,6 +83,28 @@ jobs:
 
       - run: npm test
 
+      # 임시 서명은 버전마다 달라져, 업데이트할 때마다 macOS 가 폴더 접근 권한을 다시 묻는다.
+      # 직접 만든 인증서는 Tauri 의 APPLE_CERTIFICATE 가 찾지 못해(Apple 발급 이름만 인식) 키체인에 직접 넣는다
+      - name: macOS 서명 인증서 준비
+        if: matrix.platform == 'macos-latest'
+        env:
+          MAC_SIGNING_CERTIFICATE: ${{ secrets.MAC_SIGNING_CERTIFICATE }}
+          MAC_SIGNING_PASSWORD: ${{ secrets.MAC_SIGNING_PASSWORD }}
+        run: |
+          keychain="$HOME/Library/Keychains/signing.keychain-db"
+          password=$(openssl rand -hex 16)
+          echo "$MAC_SIGNING_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/signing.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -t 7200 -u "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/signing.p12" -k "$keychain" -P "$MAC_SIGNING_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/signing.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" > /dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -p codesigning "$keychain" | grep -oE '[0-9A-F]{40}' | head -1)
+          test -n "$identity"
+          echo "APPLE_SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
       - uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -92,6 +114,13 @@ jobs:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           includeUpdaterJson: false
           args: ${{ matrix.args }}
+
+      - name: macOS 서명 확인
+        if: matrix.platform == 'macos-latest'
+        run: |
+          app=$(find src-tauri/target -path '*release/bundle/macos/*.app' -maxdepth 6 | head -1)
+          codesign --verify --deep --strict "$app"
+          codesign -d -r- "$app" 2>&1 | grep -i "certificate leaf = H\"$APPLE_SIGNING_IDENTITY\""
 
   publish:
     needs: build

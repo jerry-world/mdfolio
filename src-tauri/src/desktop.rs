@@ -147,7 +147,7 @@ async fn new_window(app: AppHandle, state: State<'_, AppState>, request: OpenReq
     let label = format!("window-{number}");
     state.queue.lock().unwrap().windows.insert(label.clone(), request);
     let mut builder = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("index.html".into()))
-        .title("MDFolio")
+        .title("PageFolio")
         .inner_size(1100.0, 800.0)
         .min_inner_size(520.0, 360.0);
     #[cfg(target_os = "macos")]
@@ -581,19 +581,19 @@ fn build_menu(app: &AppHandle) -> tauri::Result<Menu<Wry>> {
     let mut submenus: Vec<Submenu<Wry>> = Vec::new();
     if cfg!(target_os = "macos") {
         submenus.push(
-            SubmenuBuilder::new(app, "MDFolio")
-                .item(&PredefinedMenuItem::about(app, Some("MDFolio에 관하여"), None)?)
+            SubmenuBuilder::new(app, "PageFolio")
+                .item(&PredefinedMenuItem::about(app, Some("PageFolio에 관하여"), None)?)
                 .item(&menu_item(app, "check-update", "업데이트 확인…", None)?)
                 .separator()
                 .item(&menu_item(app, "settings", "설정…", Some("CmdOrCtrl+Comma"))?)
                 .separator()
                 .item(&PredefinedMenuItem::services(app, Some("서비스"))?)
                 .separator()
-                .item(&PredefinedMenuItem::hide(app, Some("MDFolio 가리기"))?)
+                .item(&PredefinedMenuItem::hide(app, Some("PageFolio 가리기"))?)
                 .item(&PredefinedMenuItem::hide_others(app, Some("기타 가리기"))?)
                 .item(&PredefinedMenuItem::show_all(app, Some("모두 보기"))?)
                 .separator()
-                .item(&menu_item(app, "quit", "MDFolio 종료", Some("CmdOrCtrl+Q"))?)
+                .item(&menu_item(app, "quit", "PageFolio 종료", Some("CmdOrCtrl+Q"))?)
                 .build()?,
         );
     }
@@ -680,13 +680,25 @@ pub fn run() {
             set_window_dirty
         ])
         .build(tauri::generate_context!())
-        .expect("MDFolio 를 시작하지 못했습니다");
+        .expect("PageFolio 를 시작하지 못했습니다");
 
-    app.run(|_app, _event| {
+    #[cfg(target_os = "macos")]
+    let mut restarting = false;
+    app.run(move |_app, _event| {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Opened { urls } = &_event {
-            let paths = urls.iter().filter_map(|url| url.to_file_path().ok());
-            deliver(_app, open_request_from(paths));
+        match &_event {
+            tauri::RunEvent::Opened { urls } => {
+                let paths = urls.iter().filter_map(|url| url.to_file_path().ok());
+                deliver(_app, open_request_from(paths));
+            }
+            tauri::RunEvent::ExitRequested { code, .. } => restarting = *code == Some(tauri::RESTART_EXIT_CODE),
+            // 다시 시작할 때는 지금 경로로 새 앱을 띄우므로 이름을 바꾸면 안 된다
+            tauri::RunEvent::Exit if !restarting => {
+                if let Ok(executable) = std::env::current_exe() {
+                    crate::renamed_app::adopt_new_name(&executable);
+                }
+            }
+            _ => {}
         }
     });
 }

@@ -2,6 +2,8 @@
 mod default_app;
 #[cfg(desktop)]
 mod desktop;
+#[cfg(target_os = "macos")]
+mod renamed_app;
 #[cfg(mobile)]
 mod mobile;
 

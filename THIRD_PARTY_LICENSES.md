@@ -1,6 +1,6 @@
 # 서드파티 라이선스 고지
 
-MDFolio 에 포함되어 배포되는 오픈소스 라이브러리의 저작권·라이선스 고지입니다. 이 파일은 `scripts/generate-licenses.py` 로 만듭니다.
+PageFolio 에 포함되어 배포되는 오픈소스 라이브러리의 저작권·라이선스 고지입니다. 이 파일은 `scripts/generate-licenses.py` 로 만듭니다.
 
 MPL-2.0 로 배포되는 crate(cssparser, selectors 등)는 수정하지 않고 사용하며, 원본 소스는 https://crates.io 에서 받을 수 있습니다.
 

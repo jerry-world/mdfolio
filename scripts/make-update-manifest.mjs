@@ -8,13 +8,13 @@ if (!output) throw new Error("인자 4개가 필요합니다: 저장소, 태그,
 const version = tag.replace(/^v/, "");
 
 const TARGETS = [
-  { file: "MDFolio_aarch64.app.tar.gz", platforms: ["darwin-aarch64", "darwin-aarch64-app"] },
-  { file: "MDFolio_x64.app.tar.gz", platforms: ["darwin-x86_64", "darwin-x86_64-app"] },
-  { file: `MDFolio_${version}_x64_en-US.msi`, platforms: ["windows-x86_64", "windows-x86_64-msi"] },
-  { file: `MDFolio_${version}_x64-setup.exe`, platforms: ["windows-x86_64-nsis"] },
-  { file: `MDFolio_${version}_amd64.AppImage`, platforms: ["linux-x86_64", "linux-x86_64-appimage"] },
-  { file: `MDFolio_${version}_amd64.deb`, platforms: ["linux-x86_64-deb"] },
-  { file: `MDFolio-${version}-1.x86_64.rpm`, platforms: ["linux-x86_64-rpm"] },
+  { file: "PageFolio_aarch64.app.tar.gz", platforms: ["darwin-aarch64", "darwin-aarch64-app"] },
+  { file: "PageFolio_x64.app.tar.gz", platforms: ["darwin-x86_64", "darwin-x86_64-app"] },
+  { file: `PageFolio_${version}_x64_en-US.msi`, platforms: ["windows-x86_64", "windows-x86_64-msi"] },
+  { file: `PageFolio_${version}_x64-setup.exe`, platforms: ["windows-x86_64-nsis"] },
+  { file: `PageFolio_${version}_amd64.AppImage`, platforms: ["linux-x86_64", "linux-x86_64-appimage"] },
+  { file: `PageFolio_${version}_amd64.deb`, platforms: ["linux-x86_64-deb"] },
+  { file: `PageFolio-${version}-1.x86_64.rpm`, platforms: ["linux-x86_64-rpm"] },
 ];
 
 // 하나라도 빠진 채 공개하면 그 OS 는 업데이트를 못 받으므로 멈춘다

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MDFolio",
+  "productName": "PageFolio",
   "version": "0.5.1",
   "identifier": "dev.jerryworld.mdfolio",
   "build": {
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "MDFolio",
+        "title": "PageFolio",
         "width": 1200,
         "height": 860,
         "minWidth": 520,
@@ -70,7 +70,27 @@
       "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md"
     },
     "copyright": "© 2026 jerry-world",
-    "createUpdaterArtifacts": true
+    "createUpdaterArtifacts": true,
+    "linux": {
+      "deb": {
+        "conflicts": [
+          "md-folio"
+        ],
+        "replaces": [
+          "md-folio"
+        ]
+      },
+      "rpm": {
+        "obsoletes": [
+          "md-folio"
+        ]
+      }
+    },
+    "windows": {
+      "wix": {
+        "upgradeCode": "6374710e-7111-589b-9b53-fa78d326bcdf"
+      }
+    }
   },
   "plugins": {
     "updater": {

@@ -136,7 +136,7 @@ type DropTarget =
   | { kind: "insert"; pane: Pane; side: "before" | "after"; axis: "horizontal" | "vertical" }
   | { kind: "cell"; cell: CellPosition; marker: HTMLElement };
 
-const APP_NAME = "MDFolio";
+const APP_NAME = "PageFolio";
 const MAX_CLOSED = 30;
 const DRAG_THRESHOLD = 5;
 const EDGE_ZONE_PX = 56;

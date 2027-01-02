@@ -1,13 +1,15 @@
-# MDFolio
+# PageFolio
 
 가벼운 마크다운·PDF 뷰어. 여러 문서를 탭으로 열고, 화면을 나눠 나란히 본다. 본문 스타일은 [water.css](https://watercss.kognise.dev/)(라이트/다크).
 
-Tauri 2(Rust + 각 OS 내장 웹뷰)로 만들어 macOS·Windows·Linux 를 같은 코드로 지원한다. macOS 판은 로컬에서, Windows·Linux 판은 버전 태그를 push 하면 GitHub Actions(.github/workflows/release.yml)가 빌드해 같은 Release 에 올린다.
+Tauri 2(Rust + 각 OS 내장 웹뷰)로 만들어 macOS·Windows·Linux 를 같은 코드로 지원한다. macOS 판은 로컬에서, Windows·Linux 판은 버전 태그를 push 하면 GitHub Actions(.github/workflows/release.yml)가 빌드해 같은 Release 에 올린다. 휴대폰 앱(Android)은 `src/mobile/` 과 `src-tauri/gen/android/` 에 있다.
+
+0.5.1 까지의 이름은 MDFolio 였다. 설정·권한·자동 업데이트가 이어지도록 내부 식별자(`dev.jerryworld.mdfolio`), 실행 파일 이름, 저장소 주소는 그대로 둔다.
 
 ## 기능
 
 - **폴더(볼트)**: 폴더를 열면 왼쪽 사이드바에 md·PDF 파일 트리. 숨김 폴더·`node_modules`·볼 파일이 없는 폴더는 뺀다. 파일 이름으로 거르기, 접고 펼친 상태·최근 폴더 기억, 폴더 안 파일이 생기거나 지워지면 트리 자동 갱신. `⌘`+클릭은 옆 분할 창에 열기
-- **Finder 연동**: .md 기본 앱으로 지정 가능, 폴더 우클릭 → 다음으로 열기 → MDFolio, Dock 아이콘에 파일·폴더 끌어다 놓기
+- **Finder 연동**: .md 기본 앱으로 지정 가능, 폴더 우클릭 → 다음으로 열기 → PageFolio, Dock 아이콘에 파일·폴더 끌어다 놓기
 - **여러 창**: `⌘N` 새 창(지금 폴더를 사이드바에), `⌘⇧N` 탭을 새 창으로. 한 프로세스 안의 창이라 파일 감시·메뉴를 함께 쓰고, 메뉴·Finder 에서 연 파일은 앞에 있는 창으로 간다. 탭·배치는 창마다 따로, 다시 켜면 첫 창만 복원
 - **전역 도구 줄**: 창 맨 위(macOS 는 제목 표시줄과 합침)에 사이드바·최근 연 파일·배치 고르기·새 창 버튼
 - **설정** (`⌘,`, 도구 줄 톱니바퀴): .md 기본 앱 확인·지정(macOS), 지난 세션 복원·자동 새로 고침, 테마(문서 테마는 미리보기로 선택)·글자 크기·본문 폭·글꼴·코드 줄바꿈·Mermaid, 숨김 폴더·뺄 폴더·.md 확장자 숨기기, 버전·앱 데이터 초기화. 바꾸면 열린 모든 창에 바로 반영

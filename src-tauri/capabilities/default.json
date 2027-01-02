@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "MDFolio 기본 창 권한",
+  "description": "PageFolio 기본 창 권한",
   "windows": [
     "main",
     "window-*"

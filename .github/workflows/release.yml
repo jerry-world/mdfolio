@@ -32,7 +32,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --draft --verify-tag --title "MDFolio ${TAG#v}" --notes ""
+            gh release create "$TAG" --draft --verify-tag --title "PageFolio ${TAG#v}" --notes ""
             sleep 5
           fi
           id=$(gh release view "$TAG" --json databaseId --jq .databaseId)

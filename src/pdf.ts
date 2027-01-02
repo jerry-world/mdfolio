@@ -28,6 +28,8 @@ export interface PdfCallbacks {
   notify: (text: string) => void;
   positionChanged: () => void;
   focus: () => void;
+  /** 쪽 번호·배율이 바뀌었을 때 - 도구 줄 대신 따로 표시하는 화면용 */
+  stateChanged?: () => void;
 }
 
 interface PageView {
@@ -101,6 +103,7 @@ export class PdfView {
   private currentScale = ACTUAL_SIZE;
   private position = { page: 0, ratio: 0 };
   private laidOut = false;
+  private spread = false;
   private area: Size = { width: 0, height: 0 };
   private drawTimer: number | undefined;
   private scrollFrame = 0;
@@ -117,6 +120,8 @@ export class PdfView {
   constructor(
     private readonly host: HTMLElement,
     private readonly callbacks: PdfCallbacks,
+    /** 위쪽 줄이 내용 위에 떠 있으면 그 높이 - 쪽의 시작이 가려지지 않게 한다 */
+    private readonly topInset = 0,
   ) {
     host.classList.add("pdf-host");
     this.container.className = "pdf-pages";
@@ -137,6 +142,20 @@ export class PdfView {
 
   get percentText(): string {
     return `${Math.round((this.scale / ACTUAL_SIZE) * 100)}%`;
+  }
+
+  /** 지금 보는 쪽(1부터)과 전체 쪽 수. 아직 열지 못했으면 count 가 0 */
+  get pageState(): { page: number; count: number } {
+    return { page: this.pages.length ? this.shownPage() + 1 : 0, count: this.pages.length };
+  }
+
+  /** 지금 쪽을 그려 둔 그림판(작은 미리보기용) */
+  get currentCanvas(): HTMLCanvasElement | null {
+    return this.pages[this.position.page]?.canvas ?? null;
+  }
+
+  get fitMode(): PdfFit | null {
+    return this.fit;
   }
 
   get findQuery(): string {
@@ -296,7 +315,9 @@ export class PdfView {
   /** 칸 크기가 바뀌거나 탭이 다시 보일 때 - 맞춤 배율을 다시 계산하고 보던 자리로 돌아간다 */
   sync(): void {
     if (!this.pages.length || !this.host.clientWidth) return;
-    this.area = { width: this.host.clientWidth - PADDING * 2, height: this.host.clientHeight - PAGE_GAP * 2 };
+    if (this.spread) this.position.page -= this.position.page % 2;
+    const width = this.host.clientWidth - PADDING * 2;
+    this.area = { width: this.spread ? (width - PAGE_GAP) / 2 : width, height: this.host.clientHeight - this.topInset - PAGE_GAP * 2 };
     if (this.fit) this.currentScale = this.scaleOf(this.pages[this.position.page]);
     this.applyScale();
     this.laidOut = true;
@@ -325,6 +346,15 @@ export class PdfView {
     this.fit = fit;
     this.sync();
     this.callbacks.positionChanged();
+  }
+
+  /** 책처럼 두 쪽을 나란히 놓는다 */
+  setSpread(spread: boolean): void {
+    if (this.spread === spread) return;
+    this.spread = spread;
+    this.container.classList.toggle("spread", spread);
+    if (spread) this.position.page -= this.position.page % 2;
+    this.sync();
   }
 
   step(direction: number): void {
@@ -360,11 +390,11 @@ export class PdfView {
       if (this.pages[middle].element.offsetTop <= offset) low = middle;
       else high = middle - 1;
     }
-    return this.pages[low];
+    return this.pages[this.spread ? low - (low % 2) : low];
   }
 
   private readPosition(): void {
-    const top = this.host.scrollTop + PAGE_GAP;
+    const top = this.host.scrollTop + this.topInset + PAGE_GAP;
     const view = this.pageAt(top);
     this.position = { page: view.index, ratio: (top - view.element.offsetTop) / view.element.offsetHeight };
   }
@@ -372,9 +402,11 @@ export class PdfView {
   private scrollToPosition(): void {
     const view = this.pages[this.position.page];
     if (!view) return;
-    const { offsetTop, offsetLeft, offsetHeight, offsetWidth } = view.element;
+    const { offsetTop, offsetLeft, offsetHeight } = view.element;
+    const partner = this.spread ? this.pages[view.index + 1]?.element : undefined;
+    const offsetWidth = partner ? partner.offsetLeft + partner.offsetWidth - offsetLeft : view.element.offsetWidth;
     const width = this.host.clientWidth;
-    this.host.scrollTop = offsetTop + this.position.ratio * offsetHeight - PAGE_GAP;
+    this.host.scrollTop = offsetTop + this.position.ratio * offsetHeight - this.topInset - PAGE_GAP;
     // 더 넓은 쪽이 섞여 있으면 좁은 쪽이 화면 밖에 놓이므로 지금 쪽에 맞춰 옆 위치를 잡는다
     this.host.scrollLeft =
       offsetWidth <= width ? offsetLeft - (width - offsetWidth) / 2 : Math.max(offsetLeft - PADDING, Math.min(offsetLeft + offsetWidth + PADDING - width, this.host.scrollLeft));
@@ -407,7 +439,8 @@ export class PdfView {
 
   private visibleRange(): [number, number] {
     const top = this.host.scrollTop;
-    return [this.pageAt(top).index, this.pageAt(top + this.host.clientHeight).index];
+    const last = this.pageAt(top + this.host.clientHeight).index;
+    return [this.pageAt(top).index, this.spread ? Math.min(last + 1, this.pages.length - 1) : last];
   }
 
   private nextToDraw(): PageView | undefined {
@@ -542,6 +575,7 @@ export class PdfView {
 
   // 지나간 쪽은 멀리 있는 것부터 비운다. 숨은 탭은 보던 쪽만 남긴다
   private evict(): void {
+    if (!this.pages.length) return;
     const hidden = !this.host.clientWidth;
     const [first, last] = hidden ? [this.position.page, this.position.page] : this.visibleRange();
     const distance = (view: PageView) => Math.max(first - view.index, view.index - last, 0);
@@ -564,7 +598,8 @@ export class PdfView {
 
   goToPage(index: number, ratio = 0): void {
     if (!this.pages.length) return;
-    this.position = { page: Math.max(0, Math.min(this.pages.length - 1, index)), ratio };
+    const page = Math.max(0, Math.min(this.pages.length - 1, index));
+    this.position = { page: this.spread ? page - (page % 2) : page, ratio };
     this.scrollToPosition();
     this.updateBar();
     this.scheduleDraw(0);
@@ -817,6 +852,7 @@ export class PdfView {
     this.percent.textContent = this.percentText;
     this.bar.classList.toggle("empty", !this.pages.length);
     for (const [fit, button] of this.fitButtons) button.setAttribute("aria-pressed", String(this.fit === fit));
+    this.callbacks.stateChanged?.();
   }
 
   // 위쪽에 앞 쪽 끝이 조금 걸쳐 있으면 화면을 더 많이 차지한 쪽을 지금 쪽으로 보여 준다

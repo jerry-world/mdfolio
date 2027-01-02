@@ -1,0 +1,26 @@
+{
+  "productName": "PageFolio",
+  "identifier": "dev.jerryworld.pagefolio",
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "PageFolio",
+        "url": "mobile.html"
+      }
+    ],
+    "security": {
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
+    }
+  },
+  "bundle": {
+    "fileAssociations": [],
+    "android": {
+      "minSdkVersion": 26
+    },
+    "resources": []
+  }
+}

@@ -4,10 +4,13 @@ import process from "node:process";
 import { pdfAssets } from "./pdf-assets.ts";
 
 const host = process.env.TAURI_DEV_HOST;
+// 두 화면을 한 번에 빌드하면 공용 CSS 가 먼저 적용되어 데스크톱 모양이 바뀐다
+const page = ["android", "ios"].includes(process.env.TAURI_ENV_PLATFORM ?? "") ? "mobile.html" : "index.html";
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [pdfAssets()],
+  build: { rollupOptions: { input: page } },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

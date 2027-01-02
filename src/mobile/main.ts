@@ -485,7 +485,7 @@ function sheetContent(): string {
     case "more": {
       if (!entry) return "";
       const pdf = isPdfPath(entry.name);
-      const fit = choices("화면 맞춤", "fit", [["auto", "폭"], ["page", "쪽"]], currentView()?.pdf?.fitMode === "page" ? "page" : currentView()?.pdf?.fitMode ? "auto" : "");
+      const fit = choices("화면 맞춤", "fit", [["width", "폭"], ["page", "쪽"]], currentView()?.pdf?.fitted ?? "");
       return `${wide() ? "" : item("find", "찾기")}${pdf ? fit : size}${themes}${item("reload", "다시 읽기")}${item("close-current", "문서 닫기")}`;
     }
     case "outline": {
@@ -753,7 +753,7 @@ const ACTIONS: Record<string, (data: DOMStringMap) => void> = {
   },
   split: toggleSplit,
   fit: ({ value }) => {
-    currentView()?.pdf?.setFit(value === "page" ? "page" : "auto");
+    currentView()?.pdf?.setFit(value === "page" ? "page" : "width");
     renderSheet();
   },
   zoom: ({ value }) => setZoom(stepZoom(state.zoom, Number(value))),

@@ -1,7 +1,7 @@
 import type { PDFDocumentLoadingTask, PDFDocumentProxy, PDFPageProxy, PDFWorker, RenderTask, TextLayer } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import type { FindResult } from "./find";
-import { ACTUAL_SIZE, clampScale, fitScale, type PdfFit, renderScale, type Size, stepScale } from "./pdf-scale";
+import { ACTUAL_SIZE, clampScale, fitScale, MIN_SCALE, type PdfFit, renderScale, type Size, stepScale } from "./pdf-scale";
 import { cleanText, findInPage, findPattern, joinPageText, type PageText, type TextSpan } from "./pdf-text";
 
 type Engine = typeof import("pdfjs-dist");
@@ -122,6 +122,8 @@ export class PdfView {
     private readonly callbacks: PdfCallbacks,
     /** 위쪽 줄이 내용 위에 떠 있으면 그 높이 - 쪽의 시작이 가려지지 않게 한다 */
     private readonly topInset = 0,
+    /** 자동 맞춤에서 가로로 긴 쪽은 한 쪽이 다 보이게 한다 */
+    private readonly wholeWidePages = false,
   ) {
     host.classList.add("pdf-host");
     this.container.className = "pdf-pages";
@@ -158,6 +160,19 @@ export class PdfView {
     return this.fit;
   }
 
+  /** 맞춤 크기이거나 그보다 작게 줄였는지 */
+  get shrunkToFit(): boolean {
+    const view = this.pages[this.position.page];
+    return !this.fit && !!view && this.currentScale <= this.fittedScale("auto", view) * 1.01;
+  }
+
+  /** 지금 쪽이 폭과 쪽 가운데 어느 쪽에 맞춰져 있는지. 손으로 확대했으면 null */
+  get fitted(): "width" | "page" | null {
+    const size = this.pages[this.position.page]?.size;
+    if (!this.fit) return null;
+    return this.fit === "page" || (this.fit === "auto" && this.wholeWidePages && size && size.width > size.height) ? "page" : "width";
+  }
+
   get findQuery(): string {
     return this.query;
   }
@@ -173,7 +188,7 @@ export class PdfView {
     if (restore) {
       this.position = { page: restore.page, ratio: restore.ratio };
       this.fit = restore.fit;
-      this.currentScale = clampScale(restore.scale);
+      this.currentScale = clampScale(restore.scale, 0);
     }
     try {
       const [{ engine, worker }, data] = await Promise.all([loadEngine(), read()]);
@@ -328,7 +343,14 @@ export class PdfView {
 
   // 맞춤일 때는 쪽마다 따로 맞춘다 - 세로 문서에 가로 쪽이 섞여 있어도 옆으로 넘치지 않는다
   private scaleOf(view: PageView): number {
-    return this.fit ? fitScale(this.fit, view.size, this.area) : this.currentScale;
+    return this.fit ? this.fittedScale(this.fit, view) : this.currentScale;
+  }
+
+  private fittedScale(fit: PdfFit, view: PageView): number {
+    const scale = fitScale(fit, view.size, this.area);
+    // 휴대폰을 눕혀 발표 자료를 볼 때처럼, 가로로 긴 쪽은 폭에 맞추면 아래가 화면 밖으로 나간다
+    const whole = fit === "auto" && this.wholeWidePages && view.size.width > view.size.height;
+    return whole ? Math.min(scale, fitScale("page", view.size, this.area)) : scale;
   }
 
   private applyScale(): void {
@@ -371,7 +393,7 @@ export class PdfView {
     const ratioY = (y - before.top) / before.height;
     this.container.classList.add("zooming");
     this.fit = null;
-    this.currentScale = clampScale(scale);
+    this.currentScale = clampScale(scale, Math.min(MIN_SCALE, fitScale("page", view.size, this.area)));
     this.applyScale();
     const after = view.element.getBoundingClientRect();
     this.host.scrollLeft += after.left + after.width * ratioX - x;

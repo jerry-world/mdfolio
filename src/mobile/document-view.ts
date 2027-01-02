@@ -2,7 +2,6 @@ import { documentStyleSheet } from "../doc-styles";
 import type { Finder, FindResult } from "../find";
 import { isMarkdownPath, isPdfPath } from "../paths";
 import { type PdfOutlineItem, PdfView } from "../pdf";
-import { ACTUAL_SIZE } from "../pdf-scale";
 import { renderMarkdown, renderMermaid, slugify, upgradeCallouts } from "../render";
 import { screenRect } from "../screen-rect";
 import { installPinch } from "./pinch";
@@ -66,6 +65,7 @@ export class DocumentView {
           stateChanged: () => this.pdf && host.pageChanged(this),
         },
         host.topInset,
+        true,
       );
       this.ready = this.pdf.load(() => this.read(), saved);
       this.installPdfPinch(this.pdf);
@@ -253,9 +253,7 @@ export class DocumentView {
         pdf.zoomTo(base * factor, x, y);
       },
       end: () => {
-        const page = this.element.querySelector<HTMLElement>(".pdf-page");
-        // 화면보다 작게 오므리면 폭 맞춤으로 돌아간다
-        if (page && page.offsetWidth < this.element.clientWidth * 0.9 && pdf.scale < ACTUAL_SIZE) pdf.setFit("auto");
+        if (pdf.shrunkToFit) pdf.setFit("auto");
       },
     });
     let tap = { at: 0, x: 0, y: 0 };

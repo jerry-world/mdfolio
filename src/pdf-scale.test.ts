@@ -11,6 +11,12 @@ describe("PDF 배율", () => {
     expect(fitScale("auto", A4, { width: 400, height: 500 })).toBeCloseTo(400 / 595);
   });
 
+  it("좁은 화면에서 큰 가로 쪽도 잘리지 않게 맞춘다", () => {
+    const slide = { width: 1920, height: 1080 };
+    for (const fit of ["auto", "width", "page"] as const) expect(fitScale(fit, slide, { width: 388, height: 700 })).toBeCloseTo(388 / 1920);
+    expect(stepScale(ACTUAL_SIZE * 0.2, -1)).toBeCloseTo(ACTUAL_SIZE * 0.2);
+  });
+
   it("단계 이동은 가장 가까운 다음 단계로 가고 끝에서 멈춘다", () => {
     expect(stepScale(ACTUAL_SIZE, 1)).toBeCloseTo(ACTUAL_SIZE * 1.1);
     expect(stepScale(ACTUAL_SIZE * 1.03, -1)).toBeCloseTo(ACTUAL_SIZE);

@@ -17,21 +17,22 @@ export interface Size {
   height: number;
 }
 
-export function clampScale(scale: number): number {
-  return Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
+export function clampScale(scale: number, min = MIN_SCALE): number {
+  return Math.min(MAX_SCALE, Math.max(min, scale));
 }
 
+// 맞춤은 최소 배율에 걸리지 않게 한다 - 좁은 화면에서 큰 쪽(16:9 발표 자료 등)이 잘린다
 export function fitScale(fit: PdfFit, page: Size, area: Size): number {
   const width = area.width / page.width;
-  if (fit === "width") return clampScale(width);
-  if (fit === "page") return clampScale(Math.min(width, area.height / page.height));
-  return clampScale(Math.min(width, AUTO_MAX_SCALE));
+  if (fit === "width") return Math.min(width, MAX_SCALE);
+  if (fit === "page") return Math.min(width, area.height / page.height, MAX_SCALE);
+  return Math.min(width, AUTO_MAX_SCALE);
 }
 
 export function stepScale(scale: number, direction: number): number {
   const percent = scale / ACTUAL_SIZE;
   const next = direction > 0 ? STEPS.find((step) => step > percent + 0.005) : STEPS.filter((step) => step < percent - 0.005).pop();
-  return ACTUAL_SIZE * (next ?? (direction > 0 ? STEPS[STEPS.length - 1] : STEPS[0]));
+  return ACTUAL_SIZE * (next ?? (direction > 0 ? STEPS[STEPS.length - 1] : Math.min(percent, STEPS[0])));
 }
 
 /** 그림판 픽셀 수가 한도를 넘으면 해상도를 낮춰 그린다(큰 도면을 확대해도 메모리가 넘치지 않게) */
